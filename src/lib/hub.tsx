@@ -1,0 +1,287 @@
+// App-wide listening. The microphone is only ever on for a short, timed listen
+// (identify a song, or re-sync the highlight), then it switches off by itself.
+//
+// Two engines:
+//  - "ai": the phone records through AI noise cleanup and sends short clips to Whisper
+//    (via Jai's server). Returns words with timestamps. Best for crowd singing.
+//  - "basic": the browser's own speech recognition. Free, but weaker on singing.
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
+import { useSpeech } from './speech'
+import { useAccount } from './account'
+import { recordMic, rms, SAMPLE_RATE, type ClapStats, type LiveRecording } from './audio'
+import { cloudAsrConfigured, promptFor, transcribe, type AsrLang } from './asr'
+
+/** Heard words, oldest first. `times` (performance.now() ms when each word was sung) comes with the AI engine. */
+type Handler = (words: string[], times?: number[]) => void
+export type Engine = 'ai' | 'basic'
+
+const CHUNK_MS = 4000 // how often a clip is sent while listening
+const OVERLAP_S = 1.5 // each clip repeats the end of the last one so no word is cut in half
+const SILENCE_RMS = 0.004 // quieter clips are not sent (no cost for silence)
+
+interface ListenOptions {
+  prompt?: string
+  /** Also record audio for tune matching (even with the basic engine). */
+  tune?: boolean
+}
+
+interface Hub {
+  /** True from pressing until the last clip has been understood. */
+  active: boolean
+  listening: boolean
+  secondsLeft: number
+  engine: Engine
+  error: string | null
+  transcript: string
+  listenFor(ms: number, opts?: ListenOptions): void
+  stop(): void
+  /** Audio heard so far in this listen (16 kHz, low-cut only), for tune matching. */
+  tuneAudio(): Float32Array | null
+  /** Clapping heard during this listen (pace and strength), live. */
+  clapStats(): ClapStats | null
+  /** The audio (low-cut and clap-filtered) and clapping of the listen that just ended. */
+  lastListen(): LastListen | null
+  inject(text: string): void
+  subscribe(h: Handler): () => void
+}
+
+export interface LastListen {
+  audio: Float32Array
+  claps: ClapStats | null
+  /** performance.now() when its audio started. */
+  startedAt: number
+}
+
+const Ctx = createContext<Hub | null>(null)
+
+export function effectiveEngine(choice: string | undefined): Engine {
+  if (choice === 'basic') return 'basic'
+  if (choice === 'ai') return 'ai'
+  return cloudAsrConfigured ? 'ai' : 'basic'
+}
+
+export function HubProvider({ children }: { children: ReactNode }) {
+  const { prefs } = useAccount()
+  const engine = effectiveEngine(prefs.settings.engine)
+  const lang = prefs.settings.listenLang
+  const handlers = useRef(new Set<Handler>())
+  const [typed, setTyped] = useState('')
+  const [aiText, setAiText] = useState('')
+  const [aiError, setAiError] = useState<string | null>(null)
+  const [pending, setPending] = useState(0)
+  const emit = useCallback<Handler>((w, t) => handlers.current.forEach((h) => h(w, t)), [])
+  const speech = useSpeech(lang, (w) => emit(w))
+
+  const [secondsLeft, setSecondsLeft] = useState(0)
+  const timer = useRef<number | undefined>(undefined)
+  const deadline = useRef(0)
+  const rec = useRef<LiveRecording | null>(null)
+  const sent = useRef(0) // samples already sent
+  const lastWordAt = useRef(0)
+  const inflight = useRef(false)
+  const prompt = useRef('')
+  const session = useRef(0)
+  const last = useRef<LastListen | null>(null)
+  const snapshot = () => {
+    const r = rec.current
+    if (r) last.current = { audio: r.rawSamples(), claps: r.clapStats(), startedAt: r.startedAt }
+  }
+
+  /** Send audio recorded since the last clip (plus a little overlap) to Whisper. */
+  const sendClip = useCallback(
+    async (final: boolean) => {
+      const r = rec.current
+      if (!r || (inflight.current && !final)) return
+      const all = r.samples()
+      const from = Math.max(0, sent.current - Math.round(OVERLAP_S * SAMPLE_RATE))
+      if (all.length - sent.current < SAMPLE_RATE * 1.2) return
+      const clip = all.slice(from)
+      sent.current = all.length
+      if (rms(clip) < SILENCE_RMS) return
+      const my = session.current
+      inflight.current = true
+      setPending((p) => p + 1)
+      try {
+        const t = await transcribe(clip, lang.slice(0, 2) as AsrLang, prompt.current)
+        if (my !== session.current) return
+        setAiText(t.text.trim().split(/\s+/).slice(-14).join(' '))
+        const base = r.startedAt + (from / SAMPLE_RATE) * 1000
+        const words: string[] = []
+        const times: number[] = []
+        if (t.words.length) {
+          for (const w of t.words) {
+            const at = base + w.start * 1000
+            if (at <= lastWordAt.current + 60) continue // already heard in the overlap
+            words.push(w.word)
+            times.push(at)
+            lastWordAt.current = at
+          }
+        } else if (t.text) {
+          words.push(...t.text.trim().split(/\s+/))
+        }
+        if (words.length) emit(words, times.length === words.length ? times : undefined)
+      } catch (e) {
+        if (my === session.current) setAiError((e as Error).message)
+      } finally {
+        inflight.current = false
+        setPending((p) => p - 1)
+      }
+    },
+    [emit, lang],
+  )
+
+  const endAi = useCallback(
+    (flush: boolean) => {
+      const r = rec.current
+      if (!r) return
+      if (flush) sendClip(true).finally(() => r.stop())
+      else {
+        session.current++ // ignore answers still on the way
+        r.stop()
+      }
+      rec.current = null
+    },
+    [sendClip],
+  )
+
+  const { stop: speechStop, start: speechStart } = speech
+
+  const finish = useCallback(
+    (flush: boolean) => {
+      window.clearInterval(timer.current)
+      setSecondsLeft(0)
+      snapshot()
+      if (engine === 'ai') endAi(flush)
+      else {
+        speechStop()
+        rec.current?.stop()
+        rec.current = null
+      }
+    },
+    [engine, endAi, speechStop],
+  )
+
+  const stop = useCallback(() => finish(false), [finish])
+
+  const listenFor = useCallback(
+    (ms: number, opts?: ListenOptions) => {
+      window.clearInterval(timer.current)
+      deadline.current = Date.now() + ms
+      setSecondsLeft(Math.ceil(ms / 1000))
+      setAiError(null)
+      setAiText('')
+      last.current = null
+      if (engine === 'ai') {
+        session.current++
+        sent.current = 0
+        lastWordAt.current = 0
+        prompt.current = opts?.prompt ?? promptFor(lang.slice(0, 2) as AsrLang)
+        recordMic(true)
+          .then((r) => {
+            rec.current = r
+          })
+          .catch((e: Error) => {
+            window.clearInterval(timer.current)
+            setSecondsLeft(0)
+            setAiError(
+              e.name === 'NotAllowedError'
+                ? 'Microphone access was blocked. Allow the microphone for this site and try again.'
+                : `Could not start the microphone: ${e.message}`,
+            )
+          })
+      } else {
+        speechStart()
+        if (opts?.tune) {
+          recordMic(false)
+            .then((r) => {
+              rec.current = r
+            })
+            .catch(() => {})
+        }
+      }
+      let lastChunk = Date.now()
+      timer.current = window.setInterval(() => {
+        const left = Math.ceil((deadline.current - Date.now()) / 1000)
+        if (left <= 0) {
+          finish(true)
+          return
+        }
+        setSecondsLeft(left)
+        if (engine === 'ai' && Date.now() - lastChunk >= CHUNK_MS) {
+          lastChunk = Date.now()
+          sendClip(false)
+        }
+      }, 250)
+    },
+    [engine, lang, speechStart, finish, sendClip],
+  )
+
+  useEffect(() => {
+    if (speech.state === 'error') {
+      window.clearInterval(timer.current)
+      setSecondsLeft(0)
+    }
+  }, [speech.state])
+
+  useEffect(() => () => {
+    window.clearInterval(timer.current)
+    rec.current?.stop()
+  }, [])
+
+  const subscribe = useCallback((h: Handler) => {
+    handlers.current.add(h)
+    return () => void handlers.current.delete(h)
+  }, [])
+
+  const inject = useCallback(
+    (text: string) => {
+      const words = text.trim().split(/\s+/).filter(Boolean)
+      if (!words.length) return
+      setTyped(words.slice(-14).join(' '))
+      emit(words)
+    },
+    [emit],
+  )
+
+  // Test hook: lets automated tests and the browser console "sing" words.
+  useEffect(() => {
+    ;(window as unknown as { jaiHear?: (t: string) => void }).jaiHear = inject
+    ;(window as unknown as { jaiLastListen?: () => LastListen | null }).jaiLastListen = () => last.current
+  }, [inject])
+
+  const error = engine === 'ai' ? aiError : speech.error
+  return (
+    <Ctx.Provider
+      value={{
+        active: secondsLeft > 0 || pending > 0,
+        listening: secondsLeft > 0,
+        secondsLeft,
+        engine,
+        error,
+        transcript: (engine === 'ai' ? aiText : speech.transcript) || typed,
+        listenFor,
+        stop,
+        inject,
+        subscribe,
+        tuneAudio: () => rec.current?.rawSamples() ?? null,
+        clapStats: () => rec.current?.clapStats() ?? null,
+        lastListen: () => last.current,
+      }}
+    >
+      {children}
+    </Ctx.Provider>
+  )
+}
+
+export function useHub(): Hub {
+  const c = useContext(Ctx)
+  if (!c) throw new Error('useHub outside HubProvider')
+  return c
+}
+
+export function useHeard(handler: Handler) {
+  const hub = useHub()
+  const ref = useRef(handler)
+  ref.current = handler
+  useEffect(() => hub.subscribe((w, t) => ref.current(w, t)), [hub])
+}

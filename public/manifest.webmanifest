@@ -1,0 +1,9 @@
+{
+  "name": "Jai · Sing along",
+  "short_name": "Jai",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#1a0f0c",
+  "theme_color": "#1a0f0c",
+  "icons": [{ "src": "favicon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
