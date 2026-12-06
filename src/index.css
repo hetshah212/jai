@@ -117,6 +117,17 @@ input[type=range] { accent-color: var(--accent); }
 .step-n { flex: none; width: 34px; height: 34px; display: grid; place-items: center; border-radius: 50%; background: #fff; color: var(--accent); font-weight: 800; font-size: 1.05rem; margin-top: -3px; }
 .listen-bottom { flex: none; display: grid; place-items: center; padding: 4px 0 clamp(18px, 4vh, 40px); }
 .listen .notice { color: var(--text); }
+.status { list-style: none; margin: 0; padding: 12px 14px; display: grid; gap: 10px; border-radius: 16px; background: color-mix(in srgb, #000 18%, transparent); }
+.status li { display: grid; grid-template-columns: 62px 1fr; gap: 4px 10px; align-items: center; font-size: .98rem; }
+.status-k { font-weight: 800; font-size: .8rem; text-transform: uppercase; letter-spacing: .06em; color: color-mix(in srgb, #fff 75%, transparent); }
+.status-v { grid-column: 2; }
+.status .meter + .status-v { grid-column: 2; }
+.status li.ok .status-v::before { content: '✓ '; color: #b9f6ca; font-weight: 800; }
+.status li.warn .status-v { color: #ffe08a; }
+.status li.bad .status-v { color: #ffd0c8; font-weight: 600; }
+.meter { height: 10px; border-radius: 5px; background: color-mix(in srgb, #fff 22%, transparent); overflow: hidden; }
+.meter span { display: block; height: 100%; background: var(--hl); border-radius: 5px; transition: width .18s; }
+.why { margin: 0; padding: 12px 14px; border-radius: 16px; background: color-mix(in srgb, #000 18%, transparent); font-size: 1.02rem; }
 .mandala { position: relative; width: clamp(190px, min(62vw, 34vh), 320px); aspect-ratio: 1; display: grid; place-items: center; }
 .mandala > svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
 .mandala .petal { fill: color-mix(in srgb, var(--hl) 30%, transparent); stroke: color-mix(in srgb, #fff 30%, transparent); stroke-width: .6; transition: fill .25s; }

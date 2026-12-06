@@ -16,11 +16,31 @@ export const SAMPLE_RATE = 16000
 let wasm: Promise<ArrayBuffer> | null = null
 const loadedCtx = new WeakSet<BaseAudioContext>()
 
+// Collects what it hears at 16 kHz, whatever rate the phone's audio runs at (iPhones run at
+// 48 kHz and give silence if asked for 16 kHz), and posts the loudness for the level meter.
 const RECORDER_SRC = `
 class JaiRecorder extends AudioWorkletProcessor {
+  constructor(opts) {
+    super()
+    this.step = sampleRate / ((opts.processorOptions && opts.processorOptions.rate) || sampleRate)
+    this.pos = 0
+    this.prev = 0
+  }
   process(inputs) {
     const ch = inputs[0] && inputs[0][0]
-    if (ch) this.port.postMessage(ch.slice(0))
+    if (!ch) return true
+    if (this.step === 1) { this.port.postMessage(ch.slice(0)); return true }
+    const out = []
+    // Linear interpolation; pos runs over [-1, ch.length) with -1 meaning the last block's end.
+    while (this.pos < ch.length - 1) {
+      const i = Math.floor(this.pos), f = this.pos - i
+      const a = i < 0 ? this.prev : ch[i]
+      out.push(a + (ch[i + 1] - a) * f)
+      this.pos += this.step
+    }
+    this.pos -= ch.length
+    this.prev = ch[ch.length - 1]
+    this.port.postMessage(Float32Array.from(out))
     return true
   }
 }
@@ -81,14 +101,20 @@ async function chain(ctx: BaseAudioContext, input: AudioNode, clean: boolean, cl
 const KEEP_SECONDS = 40
 
 function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode) {
-  const rec = new AudioWorkletNode(ctx, 'jai-recorder')
+  const rec = new AudioWorkletNode(ctx, 'jai-recorder', { processorOptions: { rate: SAMPLE_RATE } })
   const chunks: Float32Array[] = []
   let total = 0
   let dropped = 0
+  let level = 0
   rec.port.onmessage = (e) => {
     const c = e.data as Float32Array
+    if (!c.length) return
     chunks.push(c)
     total += c.length
+    // Loudness for the level meter, smoothed so it doesn't flicker.
+    let sq = 0
+    for (let i = 0; i < c.length; i++) sq += c[i] * c[i]
+    level = level * 0.9 + Math.sqrt(sq / c.length) * 0.1
     while (total - chunks[0].length >= KEEP_SECONDS * SAMPLE_RATE) {
       const old = chunks.shift()!
       total -= old.length
@@ -108,6 +134,8 @@ function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode) {
       return all
     },
     dropped: () => dropped,
+    level: () => level,
+    node: rec,
   }
 }
 
@@ -120,17 +148,61 @@ export interface LiveRecording {
   rawSamples(): Float32Array
   /** What the clapping filter has learned so far (null until it reports). */
   clapStats(): ClapStats | null
+  /** Loudness right now (about 0 to 0.3), for the level meter. */
+  level(): number
   /** performance.now() when recording started. */
   startedAt: number
   stop(): void
 }
 
+// One audio engine for the whole visit, at the phone's own rate. iPhones allow only a few, and
+// only start one from a tap: call unlockAudio() first thing in the tap handler.
+let shared: AudioContext | null = null
+
+export function unlockAudio(): AudioContext | null {
+  try {
+    const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext
+    if (!AC) return null
+    if (!shared || shared.state === 'closed') {
+      shared = new AC()
+      // iOS pauses audio on calls and app switches ("interrupted"); pick up again after.
+      shared.onstatechange = () => {
+        if (shared && shared.state !== 'running' && shared.state !== 'closed') shared.resume().catch(() => {})
+      }
+    }
+    if (shared.state !== 'running') shared.resume().catch(() => {})
+    // A silent blip, which is what iOS waits for before it lets sound through.
+    const b = shared.createBuffer(1, 1, shared.sampleRate)
+    const n = shared.createBufferSource()
+    n.buffer = b
+    n.connect(shared.destination)
+    n.start(0)
+    return shared
+  } catch {
+    return null
+  }
+}
+
+/** Opens the mic: a plain mono stream, falling back to no options for browsers that refuse them. */
+async function openMic(clean: boolean): Promise<MediaStream> {
+  if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('This browser has no microphone access. Open the site in Safari or Chrome, over https.'), { name: 'NoMic' })
+  try {
+    return await navigator.mediaDevices.getUserMedia({
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: !clean, autoGainControl: true },
+    })
+  } catch (e) {
+    if ((e as Error).name === 'NotAllowedError') throw e
+    return navigator.mediaDevices.getUserMedia({ audio: true })
+  }
+}
+
 /** Opens the mic and records through the cleanup chain until stop() is called. */
 export async function recordMic(clean: boolean): Promise<LiveRecording> {
-  const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { channelCount: 1, echoCancellation: false, noiseSuppression: !clean, autoGainControl: true },
-  })
-  const ctx = new AudioContext({ sampleRate: SAMPLE_RATE })
+  const stream = await openMic(clean)
+  // The paid AI cleanup needs a 16 kHz engine of its own; everything else uses the shared one.
+  const own = clean ? new AudioContext({ sampleRate: SAMPLE_RATE }) : null
+  const ctx = own ?? unlockAudio() ?? new AudioContext()
+  if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 800))])
   await prepare(ctx, clean)
   const src = ctx.createMediaStreamSource(stream)
   const { filtered, out, claps } = await chain(ctx, src, clean)
@@ -138,17 +210,35 @@ export async function recordMic(clean: boolean): Promise<LiveRecording> {
   const mute = ctx.createGain()
   mute.gain.value = 0
   mute.connect(ctx.destination)
-  const cleanRec = collector(ctx, out, mute)
-  const rawRec = clean ? collector(ctx, filtered, mute) : cleanRec
+  // Above 7 kHz is dropped before going down to 16 kHz, so it doesn't fold back as noise.
+  const antiAlias = (from: AudioNode) => {
+    if (ctx.sampleRate === SAMPLE_RATE) return from
+    const lp = ctx.createBiquadFilter()
+    lp.type = 'lowpass'
+    lp.frequency.value = 7000
+    from.connect(lp)
+    return lp
+  }
+  const cleanRec = collector(ctx, antiAlias(out), mute)
+  const rawRec = clean ? collector(ctx, antiAlias(filtered), mute) : cleanRec
   return {
     startedAt: performance.now(),
     samples: cleanRec.samples,
     dropped: cleanRec.dropped,
     rawSamples: rawRec.samples,
+    level: rawRec.level,
     clapStats: claps,
     stop() {
       stream.getTracks().forEach((t) => t.stop())
-      ctx.close().catch(() => {})
+      try {
+        src.disconnect()
+        cleanRec.node.port.onmessage = null
+        rawRec.node.port.onmessage = null
+        mute.disconnect()
+      } catch {
+        /* already gone */
+      }
+      own?.close().catch(() => {})
     },
   }
 }

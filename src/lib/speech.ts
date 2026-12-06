@@ -23,11 +23,40 @@ function getCtor(): (new () => Recognizer) | null {
 
 export const speechSupported = typeof window !== 'undefined' && !!getCtor()
 
+/** iPhone or iPad (iPads say they are Macs, but have touch). */
+export const isIOS =
+  typeof navigator !== 'undefined' &&
+  (/iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1))
+
+/** Plain words for the browser's speech errors. */
+function explain(code: string): string {
+  switch (code) {
+    case 'not-allowed':
+      return isIOS
+        ? 'Word recognition was blocked. In Settings → Apps → Safari → Microphone, choose Allow, then reload the page.'
+        : 'Microphone access was blocked. Allow the microphone for this site and try again.'
+    case 'service-not-allowed':
+      return isIOS
+        ? 'Word recognition is off on this iPhone. Turn on Settings → General → Keyboard → Enable Dictation, then try again.'
+        : 'This browser has word recognition turned off.'
+    case 'audio-capture':
+      return 'Word recognition could not use the microphone.'
+    case 'network':
+      return 'Word recognition needs an internet connection.'
+    case 'language-not-supported':
+      return 'Word recognition does not support this language here. Try another language under "Singing in".'
+    default:
+      return `Word recognition stopped (${code}).`
+  }
+}
+
 export type ListenState = 'off' | 'starting' | 'on' | 'error'
 
 export function useSpeech(lang: string, onWords: (words: string[]) => void) {
   const [state, setState] = useState<ListenState>('off')
   const [error, setError] = useState<string | null>(null)
+  const [heardAny, setHeardAny] = useState(false)
+  const launches = useRef(0)
   const [transcript, setTranscript] = useState('')
   const rec = useRef<Recognizer | null>(null)
   const want = useRef(false)
@@ -51,6 +80,8 @@ export function useSpeech(lang: string, onWords: (words: string[]) => void) {
     }
     want.current = true
     setError(null)
+    setHeardAny(false)
+    launches.current = 0
     setState('starting')
     const launch = () => {
       const r = new Ctor()
@@ -60,6 +91,7 @@ export function useSpeech(lang: string, onWords: (words: string[]) => void) {
       seen.current = new Map()
       r.onresult = (e) => {
         setState('on')
+        setHeardAny(true)
         const fresh: string[] = []
         let text = ''
         for (let i = 0; i < e.results.length; i++) {
@@ -79,24 +111,26 @@ export function useSpeech(lang: string, onWords: (words: string[]) => void) {
       }
       r.onerror = (e) => {
         if (e.error === 'no-speech' || e.error === 'aborted') return
-        if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
-          want.current = false
-          setError('Microphone access was blocked. Allow the microphone for this site and try again.')
-          setState('error')
-          return
-        }
-        setError(`Listening problem: ${e.error}`)
+        // Stop retrying on errors that won't go away by themselves. The rest of listening
+        // (the sound recording) carries on.
+        if (['not-allowed', 'service-not-allowed', 'language-not-supported', 'audio-capture'].includes(e.error)) want.current = false
+        setError(explain(e.error))
+        if (!want.current) setState('error')
       }
       r.onend = () => {
-        // Browsers stop after silence or ~60 s; restart while the user still wants to listen.
-        if (want.current) setTimeout(() => want.current && launch(), 150)
-        else setState('off')
+        // Browsers stop after silence or ~60 s; restart while the user still wants to listen
+        // (but not in a tight loop if it keeps ending at once).
+        if (want.current && launches.current < 40) setTimeout(() => want.current && launch(), launches.current > 3 ? 600 : 150)
+        else setState((s) => (s === 'error' ? s : 'off'))
       }
+      launches.current++
       rec.current = r
       try {
         r.start()
         setState('on')
-      } catch {
+      } catch (e) {
+        want.current = false
+        setError(explain((e as Error).name || 'start-failed'))
         setState('error')
       }
     }
@@ -108,5 +142,5 @@ export function useSpeech(lang: string, onWords: (words: string[]) => void) {
     rec.current?.abort()
   }, [])
 
-  return { state, error, transcript, start, stop, listening: state === 'on' || state === 'starting' }
+  return { state, error, transcript, heardAny, start, stop, listening: state === 'on' || state === 'starting' }
 }

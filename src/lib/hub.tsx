@@ -10,7 +10,8 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSpeech } from './speech'
 import { useAccount } from './account'
-import { recordMic, rms, SAMPLE_RATE, type ClapStats, type LiveRecording } from './audio'
+import { recordMic, rms, SAMPLE_RATE, unlockAudio, type ClapStats, type LiveRecording } from './audio'
+import { speechSupported, type ListenState } from './speech'
 import { cloudAsrConfigured, promptFor, transcribe, type AsrLang } from './asr'
 import { readConfig, useConfig } from './config'
 
@@ -46,6 +47,24 @@ interface Hub {
   lastListen(): LastListen | null
   inject(text: string): void
   subscribe(h: Handler): () => void
+  /** The microphone recording (sound level, tune, fingerprints). */
+  mic: MicState
+  micError: string | null
+  /** Loudness right now, 0 to about 0.3. */
+  level(): number
+  /** The browser's word recognition. */
+  words: ListenState | 'unsupported'
+  wordsError: string | null
+  heardWords: boolean
+}
+
+export type MicState = 'off' | 'starting' | 'on' | 'error'
+
+function micMessage(e: Error): string {
+  if (e.name === 'NotAllowedError') return 'Microphone access was blocked. Allow the microphone for this site (on iPhone: the "aA" or settings icon in the address bar → Website Settings → Microphone → Allow), then reload.'
+  if (e.name === 'NotFoundError') return 'No microphone was found on this device.'
+  if (e.name === 'NotReadableError') return 'Another app is using the microphone. Close it and try again.'
+  return `Could not start the microphone: ${e.message}`
 }
 
 export interface LastListen {
@@ -77,6 +96,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
   const speech = useSpeech(lang, (w) => emit(w))
 
   const [secondsLeft, setSecondsLeft] = useState(0)
+  const [mic, setMic] = useState<MicState>('off')
+  const [micError, setMicError] = useState<string | null>(null)
   const timer = useRef<number | undefined>(undefined)
   const deadline = useRef(0)
   const rec = useRef<LiveRecording | null>(null)
@@ -160,10 +181,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
       snapshot()
       if (engine === 'ai') endAi(flush)
       else {
+        session.current++
         speechStop()
         rec.current?.stop()
         rec.current = null
       }
+      setMic((m) => (m === 'error' ? m : 'off'))
     },
     [engine, endAi, speechStop],
   )
@@ -177,24 +200,27 @@ export function HubProvider({ children }: { children: ReactNode }) {
       setSecondsLeft(Math.ceil(ms / 1000))
       setAiError(null)
       setAiText('')
+      setMicError(null)
+      setMic('starting')
       last.current = null
+      // Must happen inside the tap, or iPhones keep the audio engine asleep.
+      unlockAudio()
+      const my = ++session.current
       if (engine === 'ai') {
-        session.current++
         sent.current = 0
         lastWordAt.current = 0
         prompt.current = opts?.prompt ?? promptFor(lang.slice(0, 2) as AsrLang)
         recordMic(true)
           .then((r) => {
+            if (my !== session.current) return r.stop()
             rec.current = r
+            setMic('on')
           })
           .catch((e: Error) => {
             window.clearInterval(timer.current)
             setSecondsLeft(0)
-            setAiError(
-              e.name === 'NotAllowedError'
-                ? 'Microphone access was blocked. Allow the microphone for this site and try again.'
-                : `Could not start the microphone: ${e.message}`,
-            )
+            setMic('error')
+            setAiError(micMessage(e))
           })
       } else {
         speechStart()
@@ -202,10 +228,15 @@ export function HubProvider({ children }: { children: ReactNode }) {
         if (opts?.tune !== false) {
           recordMic(false)
             .then((r) => {
+              if (my !== session.current || deadline.current < Date.now()) return r.stop()
               rec.current = r
+              setMic('on')
             })
-            .catch(() => {})
-        }
+            .catch((e: Error) => {
+              setMic('error')
+              setMicError(micMessage(e))
+            })
+        } else setMic('off')
       }
       let lastChunk = Date.now()
       timer.current = window.setInterval(() => {
@@ -224,12 +255,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
     [engine, lang, speechStart, finish, sendClip],
   )
 
+  // Give up only when nothing can listen: no words and no microphone recording.
+  const wordsDead = !speechSupported || speech.state === 'error'
   useEffect(() => {
-    if (speech.state === 'error') {
+    if (engine === 'basic' && wordsDead && mic === 'error') {
       window.clearInterval(timer.current)
       setSecondsLeft(0)
     }
-  }, [speech.state])
+  }, [engine, wordsDead, mic])
 
   useEffect(() => () => {
     window.clearInterval(timer.current)
@@ -257,7 +290,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
     ;(window as unknown as { jaiLastListen?: () => LastListen | null }).jaiLastListen = () => last.current
   }, [inject])
 
-  const error = engine === 'ai' ? aiError : speech.error
+  // The one message to show when listening can't work at all.
+  const error = engine === 'ai' ? aiError : wordsDead && mic === 'error' ? micError ?? speech.error : null
   return (
     <Ctx.Provider
       value={{
@@ -274,6 +308,12 @@ export function HubProvider({ children }: { children: ReactNode }) {
         tuneAudio: () => rec.current?.rawSamples() ?? null,
         clapStats: () => rec.current?.clapStats() ?? null,
         lastListen: () => last.current,
+        mic,
+        micError,
+        level: () => rec.current?.level() ?? 0,
+        words: engine === 'ai' ? 'off' : speechSupported ? speech.state : 'unsupported',
+        wordsError: engine === 'ai' ? null : speech.error,
+        heardWords: speech.heardAny,
       }}
     >
       {children}

@@ -116,11 +116,16 @@ export default function ListenPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, refs, prints])
 
-  // A clock for the petal ring.
+  // A clock for the petal ring and the sound meter.
+  const loudest = useRef(0)
   useEffect(() => {
     if (phase !== 'listening') return
-    const id = window.setInterval(() => setNow(performance.now()), 200)
+    const id = window.setInterval(() => {
+      setNow(performance.now())
+      loudest.current = Math.max(loudest.current, hub.level())
+    }, 200)
     return () => window.clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase])
 
   function open(f: { song: Song; at: number; by?: By }) {
@@ -156,6 +161,7 @@ export default function ListenPage() {
     setCands([])
     setTune([])
     wordsTop.current = null
+    loudest.current = 0
     setFound(null)
     setStartedAt(performance.now())
     setNow(performance.now())
@@ -249,7 +255,8 @@ export default function ListenPage() {
             <p className="kicker">Not sure yet</p>
             <h1>Let's try again</h1>
             <p className="lead">
-              {mode === 'hold' ? 'Hold a little longer, closer to the singers.' : 'Try again closer to the singers.'} Or pick one of the songs below.
+              {mode === 'hold' ? 'Hold a little longer, closer to the singers.' : 'Try again closer to the singers.'}{' '}
+              {showResults ? 'Or pick one of the songs below.' : ''}
             </p>
           </div>
         ) : (
@@ -265,6 +272,9 @@ export default function ListenPage() {
             </ol>
           </div>
         )}
+
+        {listening && <ListenStatus level={hub.level()} seconds={elapsed / 1000} refs={refs.length} />}
+        {phase === 'missed' && <p className="why">{missedReason(loudest.current, hub.heardWords, hub.transcript, refs.length)}</p>}
 
         {showResults && (
           <div className="heard">
@@ -359,5 +369,57 @@ export default function ListenPage() {
         </Mandala>
       </div>
     </section>
+  )
+}
+
+/** Why a listen found nothing, in plain words. */
+function missedReason(loudest: number, heardWords: boolean, transcript: string, refs: number): string {
+  if (loudest < 0.004 && !heardWords) return "Jai didn't hear any sound. Check that nothing covers the microphone at the bottom of the phone, and that the singing is loud enough where you are."
+  if (heardWords) return `Jai heard “${transcript.split(/\s+/).slice(-8).join(' ')}”, but that doesn't match any song in the list yet. Try again when the main lines are being sung.`
+  if (!refs) return 'Jai heard sound but couldn\'t make out any words. There are no reference recordings yet, so it can\'t match the tune either. Ask your admin to add some under Admin → Reference recordings.'
+  return "Jai heard sound but couldn't make out the words or match the tune yet."
+}
+
+/** Live feedback while listening: is the microphone hearing anything, are words coming through? */
+function ListenStatus({ level, seconds, refs }: { level: number; seconds: number; refs: number }) {
+  const hub = useHub()
+  const pct = Math.min(100, Math.round(Math.sqrt(Math.min(1, level / 0.15)) * 100))
+  const quiet = hub.mic === 'on' && level < 0.004 && seconds > 2.5
+  const micText =
+    hub.mic === 'error'
+      ? hub.micError
+      : hub.mic === 'starting' || hub.mic === 'off'
+        ? 'Starting the microphone…'
+        : quiet
+          ? 'Very quiet. Is something covering the microphone?'
+          : 'Hearing sound'
+  const wordsText =
+    hub.words === 'unsupported'
+      ? "This browser can't pick out words. Safari or Chrome can."
+      : hub.words === 'error'
+        ? hub.wordsError
+        : hub.heardWords
+          ? 'Hearing words'
+          : seconds > 6
+            ? 'No words yet. Hold the phone closer to the singers.'
+            : 'Listening for words…'
+  return (
+    <ul className="status" aria-live="off">
+      <li className={hub.mic === 'error' ? 'bad' : quiet ? 'warn' : hub.mic === 'on' ? 'ok' : ''}>
+        <span className="status-k">Sound</span>
+        <span className="meter" aria-hidden="true"><span style={{ width: `${hub.mic === 'on' ? pct : 0}%` }} /></span>
+        <span className="status-v">{micText}</span>
+      </li>
+      <li className={hub.words === 'error' || hub.words === 'unsupported' ? 'bad' : hub.heardWords ? 'ok' : ''}>
+        <span className="status-k">Words</span>
+        <span className="status-v">{wordsText}</span>
+      </li>
+      {refs === 0 && (
+        <li className="warn">
+          <span className="status-k">Tune</span>
+          <span className="status-v">No reference recordings yet, so Jai goes by the words only.</span>
+        </li>
+      )}
+    </ul>
   )
 }
