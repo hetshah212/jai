@@ -1,41 +1,65 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAccount } from '../lib/account'
 import { useHeard, useHub } from '../lib/hub'
-import { songTitle, type Song } from '../lib/library'
+import { songTitle, SONGS_BY_ID, type Song } from '../lib/library'
 import { identify, isConfident, type Candidate } from '../lib/match'
 import { go } from '../lib/route'
 import { phoneticKey } from '../lib/script'
 import { SAMPLE_RATE } from '../lib/audio'
 import { speechSupported } from '../lib/speech'
-import { CheckIcon, MicIcon } from '../components/Icons'
-import EnginePick from '../components/EnginePick'
+import { CheckIcon, ListIcon, MicIcon, StopIcon } from '../components/Icons'
+import Mandala from '../components/Mandala'
 import { contourOf, matchMelody, melodyConfident, melodyLikely, type MelodyMatch } from '../lib/melody'
+import { fingerprintQuery, matchPrint, printConfident, unpackPrint, type PrintRef } from '../lib/fingerprint'
 import { useRefs } from '../lib/refStore'
-import { SONGS_BY_ID } from '../lib/library'
+import { useConfig, type ListenMode } from '../lib/config'
 
 const LANGS = [
   { v: 'hi-IN', label: 'Hindi' },
   { v: 'gu-IN', label: 'Gujarati' },
-  { v: 'en-IN', label: 'English (Indian)' },
+  { v: 'en-IN', label: 'English' },
 ] as const
 
-/** How long the microphone stays on for one "Listen" press. */
-const LISTEN_MS = 12000
+/** How long the microphone stays on, by listening mode. */
+const LISTEN_MS: Record<ListenMode, number> = { tap: 12000, hold: 30000, continuous: 60 * 60 * 1000 }
 const SUCCESS_MS = 1600
 
 type Phase = 'idle' | 'listening' | 'success' | 'missed'
+type By = 'words' | 'tune' | 'both' | 'recording'
+
+const BY_TEXT: Record<By, string> = {
+  words: 'Recognised by its words',
+  tune: 'Recognised by its tune',
+  both: 'Recognised by its words and tune',
+  recording: 'Recognised the recording being played',
+}
+
+const MODE_HINT: Record<ListenMode, string> = {
+  tap: 'Tap while people sing. Jai listens for up to 12 seconds.',
+  hold: 'Press and hold while people sing. Let go when Jai says Success.',
+  continuous: 'Tap once. Jai listens through the whole song and keeps you on the right word.',
+}
 
 export default function ListenPage() {
   const hub = useHub()
+  const config = useConfig()
+  const mode = config.listenMode
   const { prefs, setSettings } = useAccount()
   const keys = useRef<string[]>([])
   const [cands, setCands] = useState<Candidate[]>([])
   const [typed, setTyped] = useState('')
   const [phase, setPhase] = useState<Phase>('idle')
-  const [found, setFound] = useState<{ song: Song; at: number; by: 'words' | 'tune' | 'both' } | null>(null)
+  const [found, setFound] = useState<{ song: Song; at: number; by: By } | null>(null)
   const [tune, setTune] = useState<MelodyMatch[]>([])
+  const [startedAt, setStartedAt] = useState(0)
+  const [now, setNow] = useState(0)
+  const holding = useRef(false)
   const wordsTop = useRef<Candidate | null>(null)
   const refs = useRefs()
+  const prints = useMemo<PrintRef[]>(
+    () => refs.filter((r) => r.print?.length).map((r) => ({ id: r.id, songId: r.songId, seconds: r.seconds, print: unpackPrint(r.print!) })),
+    [refs],
+  )
   const phaseRef = useRef<Phase>('idle')
   const script = prefs.settings.script
 
@@ -45,7 +69,7 @@ export default function ListenPage() {
   }
 
   useHeard((words) => {
-    if (phaseRef.current === 'success') return
+    if (phaseRef.current !== 'listening') return
     const next = [...keys.current, ...words.map(phoneticKey)].slice(-40)
     keys.current = next
     const ranked = identify(next)
@@ -54,15 +78,19 @@ export default function ListenPage() {
     if (isConfident(ranked)) succeed(ranked[0].song, ranked[0].position, 'words')
   })
 
-  // Tune matching, on the phone, every 2 seconds while listening.
+  // On the phone, every 2 seconds: is a known recording playing (fingerprint)? Whose tune is it?
   useEffect(() => {
     if (phase !== 'listening' || !refs.length) return
     const id = window.setInterval(() => {
       if (phaseRef.current !== 'listening') return
       const audio = hub.tuneAudio()
       if (!audio || audio.length < SAMPLE_RATE * 4) return
-      const q = contourOf(audio.slice(-SAMPLE_RATE * 15), SAMPLE_RATE)
-      const m = matchMelody(q, refs)
+      if (prints.length) {
+        const pm = matchPrint(fingerprintQuery(audio.slice(-SAMPLE_RATE * 8), SAMPLE_RATE), prints)
+        const song = pm[0] && SONGS_BY_ID.get(pm[0].songId)
+        if (song && printConfident(pm)) return succeed(song, Math.round(pm[0].at * (song.words.length - 1)), 'recording')
+      }
+      const m = matchMelody(contourOf(audio.slice(-SAMPLE_RATE * 15), SAMPLE_RATE), refs)
       setTune(m.slice(0, 3))
       const top = m[0]
       const song = top && SONGS_BY_ID.get(top.songId)
@@ -73,172 +101,235 @@ export default function ListenPage() {
     }, 2000)
     return () => window.clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, refs])
+  }, [phase, refs, prints])
 
-  function succeed(song: Song, position: number, by: 'words' | 'tune' | 'both') {
+  // A clock for the petal ring.
+  useEffect(() => {
+    if (phase !== 'listening') return
+    const id = window.setInterval(() => setNow(performance.now()), 200)
+    return () => window.clearInterval(id)
+  }, [phase])
+
+  function open(f: { song: Song; at: number }) {
+    go(`song/${f.song.id}?at=${f.at}&from=listen${mode === 'continuous' ? '&live=1' : ''}`)
+  }
+
+  function succeed(song: Song, position: number, by: By) {
     if (phaseRef.current === 'success') return
-    hub.stop() // the mic goes off as soon as the song is known
+    // The microphone goes off as soon as the song is known, unless it should follow the whole song.
+    if (mode !== 'continuous') hub.stop()
     setP('success')
     // The singers keep going while "Success" shows, so open a little further on.
     const ahead = Math.round((prefs.settings.tempos[song.id] ?? song.tempo) * (SUCCESS_MS / 1000))
-    const at = Math.min(song.words.length - 1, position + 1 + ahead)
-    setFound({ song, at, by })
+    setFound({ song, at: Math.min(song.words.length - 1, position + 1 + ahead), by })
   }
 
+  // After Success: open the words. In hold mode, when the button is let go (or after a moment).
   useEffect(() => {
     if (phase !== 'success' || !found) return
-    const t = window.setTimeout(() => go(`song/${found.song.id}?at=${found.at}&from=listen`), SUCCESS_MS)
+    const wait = mode === 'hold' && holding.current ? 4000 : SUCCESS_MS
+    const t = window.setTimeout(() => open(found), wait)
     return () => window.clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, found])
 
-  // The timed listen ran out without a confident match.
+  // The listen ended without a confident match.
   useEffect(() => {
     if (phase === 'listening' && !hub.active) setP(hub.error ? 'idle' : 'missed')
   }, [hub.active, phase, hub.error])
 
-  const press = () => {
-    if (phase === 'listening') {
-      hub.stop()
-      setP('idle')
-      return
-    }
+  const start = () => {
     keys.current = []
     setCands([])
     setTune([])
     wordsTop.current = null
     setFound(null)
+    setStartedAt(performance.now())
+    setNow(performance.now())
     setP('listening')
-    hub.listenFor(LISTEN_MS, { tune: refs.length > 0 })
+    hub.listenFor(LISTEN_MS[mode])
   }
 
-  const best = cands[0]?.score ?? 1
+  const stop = () => {
+    hub.stop()
+    setP(cands.length || tune.length ? 'missed' : 'idle')
+  }
 
-  if (phase === 'success' && found) {
-    return (
-      <section className="listen">
-        <div className="success" role="status">
-          <span className="success-mark"><CheckIcon /></span>
-          <p className="success-word">Success</p>
-          <h1>{songTitle(found.song, script)}</h1>
-          {script !== 'en' && <p className="lead">{found.song.title.en}</p>}
-          <p className="fine">
-            {found.by === 'tune' ? 'Recognised by its tune' : found.by === 'both' ? 'Recognised by its words and tune' : 'Recognised by its words'} · microphone off · opening the words…
-          </p>
-        </div>
-      </section>
-    )
+  // Tap and continuous: one tap starts, another stops.
+  const onTap = () => {
+    if (mode === 'hold') return
+    if (phaseRef.current === 'listening') stop()
+    else start()
+  }
+
+  // Hold: listen while pressed.
+  const onDown = (e: React.PointerEvent) => {
+    if (mode !== 'hold') return
+    e.preventDefault()
+    ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
+    holding.current = true
+    start()
+  }
+  const onUp = () => {
+    if (mode !== 'hold' || !holding.current) return
+    holding.current = false
+    if (phaseRef.current === 'success' && found) open(found)
+    else if (phaseRef.current === 'listening') stop()
+  }
+  const onKey = (e: React.KeyboardEvent, down: boolean) => {
+    if (mode !== 'hold' || (e.key !== ' ' && e.key !== 'Enter') || e.repeat) return
+    e.preventDefault()
+    if (down) {
+      holding.current = true
+      start()
+    } else onUp()
   }
 
   const listening = phase === 'listening'
+  const elapsed = listening ? Math.max(0, now - startedAt) : 0
+  const progress = phase === 'success' ? 1 : mode === 'tap' ? elapsed / LISTEN_MS.tap : mode === 'hold' ? Math.min(1, elapsed / 15000) : listening ? 1 : 0
+  const best = cands[0]?.score ?? 1
+
+  const label =
+    phase === 'success'
+      ? 'Success'
+      : listening
+        ? mode === 'tap'
+          ? hub.secondsLeft > 0 ? `${hub.secondsLeft}` : '…'
+          : mode === 'hold'
+            ? 'Listening'
+            : 'Stop'
+        : mode === 'hold'
+          ? 'Hold'
+          : 'Listen'
 
   return (
     <section className="listen">
-      <div className="listen-hero">
-        <button className={`mic ${listening ? 'on' : ''}`} onClick={press} aria-pressed={listening}>
-          <span className="mic-ring" />
-          <MicIcon />
-          <span className="mic-label">{listening ? (hub.secondsLeft > 0 ? `Listening ${hub.secondsLeft}` : 'Checking…') : 'Listen'}</span>
-        </button>
-        {listening ? (
-          <p className="hint">
-            {hub.secondsLeft > 0
-              ? `Hold your phone towards the singers. The microphone turns off by itself in ${hub.secondsLeft} seconds.`
-              : 'Microphone off. Checking the last few seconds…'}
-          </p>
-        ) : phase === 'missed' ? (
-          <p className="hint"><b>Jai couldn't tell which song this is yet.</b> Tap Listen to try again, closer to the singers, or pick below.</p>
-        ) : (
-          <ol className="steps">
-            <li><b>1</b>Tap Listen while people sing</li>
-            <li><b>2</b>Jai finds the song in a few seconds</li>
-            <li><b>3</b>The mic turns off and the words appear</li>
-          </ol>
-        )}
-        <label className="lang-pick">
-          Singing in
-          <select
-            value={prefs.settings.listenLang}
-            onChange={(e) => {
-              hub.stop()
-              setP('idle')
-              setSettings({ listenLang: e.target.value as typeof prefs.settings.listenLang })
-            }}
+      <div className={`listen-hero ${phase}`}>
+        <Mandala progress={progress} state={phase === 'success' ? 'success' : listening ? 'listening' : 'idle'}>
+          <button
+            className={`mic ${listening ? 'on' : ''} ${phase === 'success' ? 'done' : ''} mode-${mode}`}
+            onClick={onTap}
+            onPointerDown={onDown}
+            onPointerUp={onUp}
+            onPointerCancel={onUp}
+            onKeyDown={(e) => onKey(e, true)}
+            onKeyUp={(e) => onKey(e, false)}
+            onContextMenu={(e) => e.preventDefault()}
+            aria-pressed={listening}
+            aria-label={mode === 'hold' ? 'Press and hold to listen' : listening ? 'Stop listening' : 'Listen'}
           >
-            {LANGS.map((l) => (
-              <option key={l.v} value={l.v}>{l.label}</option>
-            ))}
-          </select>
-        </label>
-        <EnginePick />
-        {hub.engine === 'basic' && !speechSupported && (
-          <p className="notice">This browser can't listen. Chrome, Edge or Safari can; meanwhile, type a line below or pick from the song list.</p>
-        )}
-        {hub.error && <p className="notice">{hub.error}</p>}
+            {phase === 'success' ? <CheckIcon /> : listening && mode === 'continuous' ? <StopIcon /> : <MicIcon />}
+            <span className="mic-label">{label}</span>
+          </button>
+        </Mandala>
+
+        <div className="listen-copy" role="status" aria-live="polite">
+          {phase === 'success' && found ? (
+            <>
+              <h1 className="found-title">{songTitle(found.song, script)}</h1>
+              <p className="lead">
+                {script !== 'en' && <>{found.song.title.en} · </>}
+                {BY_TEXT[found.by]}
+              </p>
+              <p className="found-next">
+                {mode === 'hold' && holding.current ? 'You can let go now.' : mode === 'continuous' ? 'Still listening, opening the words…' : 'Microphone off. Opening the words…'}
+              </p>
+            </>
+          ) : listening ? (
+            <>
+              <h1>{mode === 'continuous' ? 'Listening along' : 'Listening…'}</h1>
+              <p className="lead">
+                {mode === 'hold'
+                  ? 'Keep holding while people sing.'
+                  : mode === 'continuous'
+                    ? 'Jai will stay with you for the whole song. Tap Stop to turn the microphone off.'
+                    : 'Point your phone towards the singers.'}
+              </p>
+            </>
+          ) : phase === 'missed' ? (
+            <>
+              <h1>Not sure yet</h1>
+              <p className="lead">{mode === 'hold' ? 'Hold a little longer, closer to the singers, or pick a song below.' : 'Try again closer to the singers, or pick a song below.'}</p>
+            </>
+          ) : (
+            <>
+              <h1>Which bhajan is this?</h1>
+              <p className="lead">{MODE_HINT[mode]}</p>
+            </>
+          )}
+        </div>
       </div>
 
-      {(listening || phase === 'missed') && tune.length > 0 && (
+      {(listening || phase === 'missed') && (tune.length > 0 || cands.length > 0 || hub.transcript) && (
         <div className="heard">
-          <div className="heard-label">{phase === 'missed' ? 'Closest tunes' : 'Tune'}</div>
+          {listening && hub.transcript && <p className="heard-text">“{hub.transcript}”</p>}
           <ul className="cands">
-            {tune.map((t) => {
-              const song = SONGS_BY_ID.get(t.songId)
-              return song ? (
-                <li key={t.songId}>
-                  <button onClick={() => go(`song/${song.id}?at=${Math.round(t.at * (song.words.length - 1))}&from=listen`)}>
-                    <span className="cand-title">{songTitle(song, script)}</span>
-                    <span className="cand-sub">by tune · {song.title.en}</span>
-                    <span className="bar"><span style={{ width: `${Math.round(Math.max(5, 100 - t.cost * 150))}%` }} /></span>
-                  </button>
-                </li>
-              ) : null
-            })}
+            {cands.map((c) => (
+              <li key={c.song.id}>
+                <button onClick={() => go(`song/${c.song.id}?at=${c.position}&from=listen`)}>
+                  <span className="cand-title">{songTitle(c.song, script)}</span>
+                  <span className="cand-sub">{c.song.title.en} · by words</span>
+                  <span className="bar"><span style={{ width: `${Math.round((c.score / best) * 100)}%` }} /></span>
+                </button>
+              </li>
+            ))}
+            {tune
+              .filter((t) => !cands.some((c) => c.song.id === t.songId))
+              .map((t) => {
+                const song = SONGS_BY_ID.get(t.songId)
+                return song ? (
+                  <li key={t.songId}>
+                    <button onClick={() => go(`song/${song.id}?at=${Math.round(t.at * (song.words.length - 1))}&from=listen`)}>
+                      <span className="cand-title">{songTitle(song, script)}</span>
+                      <span className="cand-sub">{song.title.en} · by tune</span>
+                      <span className="bar"><span style={{ width: `${Math.round(Math.max(5, 100 - t.cost * 150))}%` }} /></span>
+                    </button>
+                  </li>
+                ) : null
+              })}
           </ul>
         </div>
       )}
 
-      {(listening || phase === 'missed') && (hub.transcript || cands.length > 0) && (
-        <div className="heard">
-          <div className="heard-label">{phase === 'missed' ? 'Is it one of these?' : 'Heard'}</div>
-          {listening && <div className="heard-text">{hub.transcript || '…'}</div>}
-          {cands.length > 0 && (
-            <ul className="cands">
-              {cands.map((c) => (
-                <li key={c.song.id}>
-                  <button onClick={() => go(`song/${c.song.id}?at=${c.position}&from=listen`)}>
-                    <span className="cand-title">{songTitle(c.song, script)}</span>
-                    <span className="cand-sub">{c.song.title.en}</span>
-                    <span className="bar"><span style={{ width: `${Math.round((c.score / best) * 100)}%` }} /></span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
+      {!listening && phase !== 'success' && (
+        <div className="listen-more">
+          <form
+            className="typein"
+            onSubmit={(e) => {
+              e.preventDefault()
+              if (!typed.trim()) return
+              keys.current = []
+              setP('listening')
+              hub.inject(typed)
+              if (phaseRef.current === 'listening') setP('missed')
+              setTyped('')
+            }}
+          >
+            <label htmlFor="typein">Or type a few words you hear</label>
+            <div className="field-row">
+              <input id="typein" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="jai jagdish hare · जय गणेश देवा" />
+              <button type="submit" className="btn primary">Find</button>
+            </div>
+          </form>
+          <div className="listen-foot">
+            <a href="#/songs" className="btn"><ListIcon />All songs</a>
+            <label className="lang-pick">
+              Singing in
+              <select
+                value={prefs.settings.listenLang}
+                onChange={(e) => setSettings({ listenLang: e.target.value as typeof prefs.settings.listenLang })}
+              >
+                {LANGS.map((l) => (
+                  <option key={l.v} value={l.v}>{l.label}</option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {!speechSupported && <p className="notice">This browser can't recognise words, so Jai will go by the tune only. Chrome, Edge and Safari can also hear the words.</p>}
+          {hub.error && <p className="notice">{hub.error}</p>}
         </div>
       )}
-
-      <form
-        className="typein"
-        onSubmit={(e) => {
-          e.preventDefault()
-          if (phaseRef.current !== 'listening') {
-            keys.current = []
-            setP('missed')
-          }
-          hub.inject(typed)
-          setTyped('')
-        }}
-      >
-        <label htmlFor="typein">No microphone? Type a few words you hear</label>
-        <div className="row">
-          <input id="typein" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="e.g. jai jagdish hare  or  जय गणेश देवा" />
-          <button type="submit">Find</button>
-        </div>
-      </form>
-
-      <p className="or">
-        or <a href="#/songs" className="btn">Choose a song from the list</a>
-      </p>
-
     </section>
   )
 }

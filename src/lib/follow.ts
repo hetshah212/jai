@@ -89,6 +89,9 @@ export function useFollower(song: Song, mode: Mode, pace: number, playing: boole
         last = { pos: hit, t: times?.[k] ?? performance.now() }
         hits.current.push({ ...last, turn: turnRef.current })
         passes.current.push({ line, pos: hit })
+        // Listening all song: keep only recent history.
+        if (hits.current.length > 300) hits.current.splice(0, 100)
+        if (passes.current.length > 300) passes.current.splice(0, 100)
         cur.current = hit
       }
       if (!last) return
@@ -121,14 +124,17 @@ export function useFollower(song: Song, mode: Mode, pace: number, playing: boole
   const syncHits = useCallback(() => hits.current.length, [])
 
   /** Lines and positions heard since beginSync, in order (for call-and-response detection). */
-  const syncPasses = useCallback(() => passes.current.slice(), [])
+  const syncPasses = useCallback((last?: number) => (last ? passes.current.slice(-last) : passes.current.slice()), [])
 
-  /** Pace measured since beginSync, in the same units as `pace`, or null if too little was heard. */
-  const measuredPace = useCallback((): number | null => {
-    if (!repeatRef.current) return paceFromHits(song, hits.current)
+  /** Pace measured since beginSync (or over the last `withinMs` only), in the same units as
+   *  `pace`, or null if too little was heard. */
+  const measuredPace = useCallback((withinMs?: number): number | null => {
+    const since = withinMs ? performance.now() - withinMs : -Infinity
+    const hs = hits.current.filter((h) => h.t >= since)
+    if (!repeatRef.current) return paceFromHits(song, hs)
     // Each line is sung twice: count beats as if the song were written out with repeats.
     return paceFromBeats(
-      hits.current.map((h) => {
+      hs.map((h) => {
         const w = song.words[h.pos]
         const lw = song.lines[w.line].words
         const lineStart = lw[0].index

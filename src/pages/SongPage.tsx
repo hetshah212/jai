@@ -2,11 +2,17 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAccount } from '../lib/account'
 import { MAX_RATE, MIN_RATE, useFollower, type Mode } from '../lib/follow'
 import { useHeard, useHub } from '../lib/hub'
-import { ChevronDown, ChevronLeft, ChevronUp, MicIcon, PauseIcon, PlayIcon, RestartIcon, StarIcon, SyncIcon } from '../components/Icons'
+import { BookIcon, ChevronDown, ChevronLeft, ChevronUp, MicIcon, PauseIcon, PlayIcon, RestartIcon, StarIcon, StopIcon, SyncIcon } from '../components/Icons'
 import { SONGS_BY_ID, songTitle } from '../lib/library'
 import type { Script } from '../lib/script'
 import { detectCallResponse } from '../lib/callResponse'
 import { SAMPLE_RATE } from '../lib/audio'
+import { useConfig } from '../lib/config'
+
+const SYNC_MS = 8000
+const SYNC_REPEAT_MS = 11000
+const HOLD_MAX_MS = 30000
+const LIVE_MS = 60 * 60 * 1000
 
 export default function SongPage({ id, query }: { id: string; query: URLSearchParams }) {
   const song = SONGS_BY_ID.get(id)
@@ -24,6 +30,7 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   const song = SONGS_BY_ID.get(songId)!
   const { prefs, setSettings, toggleFavorite, addHistory } = useAccount()
   const hub = useHub()
+  const { listenMode } = useConfig()
   const [mode, setMode] = useState<Mode>('pace')
   const [playing, setPlaying] = useState(fromListen)
   const [showMeaning, setShowMeaning] = useState(false)
@@ -34,8 +41,11 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   const repeat = prefs.settings.repeat?.[song.id] ?? !!song.callResponse
   const setRepeat = (on: boolean) => setSettings({ repeat: { ...prefs.settings.repeat, [song.id]: on } })
   const sheet = useRef<HTMLDivElement>(null)
+  const holding = useRef(false)
 
   const f = useFollower(song, mode, pace, playing, repeat)
+  // Listening all song: the microphone stays on and keeps the highlight with the singers.
+  const live = listenMode === 'continuous' && hub.listening && !syncing
 
   const setPace = (v: number) => {
     const r = Math.max(MIN_RATE, Math.min(MAX_RATE, Math.round(v * 100) / 100))
@@ -45,44 +55,64 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   useEffect(() => {
     addHistory(song.id)
     if (startAt > 0) f.jumpTo(startAt)
+    if (fromListen && listenMode === 'continuous') f.beginSync()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [song.id])
 
+  // Leaving the song turns the microphone off (checked a moment later, so React's
+  // development double-mount doesn't count as leaving).
+  const mounted = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+      window.setTimeout(() => !mounted.current && hub.stop(), 0)
+    }
+  }, [])  // eslint-disable-line react-hooks/exhaustive-deps
+
   useEffect(() => {
     if (!toast) return
-    const t = window.setTimeout(() => setToast(null), 6000)
+    const t = window.setTimeout(() => setToast(null), 7000)
     return () => window.clearTimeout(t)
   }, [toast])
 
+  const currentLine = useMemo(() => song.words[f.cursor]?.line ?? 0, [song, f.cursor])
+
+  /** Hint for the paid AI engine (if on): the lines around where we think the singers are. */
+  const nearText = () => {
+    const lang = prefs.settings.listenLang.slice(0, 2) as 'hi' | 'gu' | 'en'
+    return song.lines
+      .slice(Math.max(0, currentLine - 1), currentLine + 5)
+      .map((l) => l.words.map((w) => w.text[lang]).join(' '))
+      .join(' ')
+  }
+
   // Re-sync: a short listen that jumps to the line being sung and measures the crowd's speed.
-  const startSync = () => {
-    if (syncing) {
-      hub.stop()
-      return
-    }
+  const startSync = (ms: number) => {
     f.beginSync()
     setToast(null)
     setSyncing(true)
     setMode('pace')
     setPlaying(true)
-    // Hint the AI with the lines around where we think the singers are.
-    const lang = prefs.settings.listenLang.slice(0, 2) as 'hi' | 'gu' | 'en'
-    const near = song.lines
-      .slice(Math.max(0, currentLine - 1), currentLine + 5)
-      .map((l) => l.words.map((w) => w.text[lang]).join(' '))
-      .join(' ')
-    // Record the sound too, for the clapping pace and to hear leader and crowd turns.
-    hub.listenFor(repeat ? SYNC_REPEAT_MS : SYNC_MS, { prompt: near, tune: true })
+    hub.listenFor(ms, { prompt: nearText() })
+  }
+  const startLive = () => {
+    f.beginSync()
+    setToast(null)
+    setMode('pace')
+    setPlaying(true)
+    hub.listenFor(LIVE_MS, { prompt: nearText() })
   }
 
   useHeard((w, t) => {
-    if (!syncing) return
+    if (!syncing && !live) return
     f.onHeard(w, t)
-    // Enough heard to measure: switch the mic off early (with call and response, listen
-    // long enough to hear both the leader and the crowd).
-    if (f.syncHits() >= (repeat ? 16 : 10)) hub.stop()
+    // Tap re-sync: enough heard to measure, so switch the mic off early (with call and
+    // response, listen long enough to hear both the leader and the crowd).
+    if (syncing && listenMode === 'tap' && f.syncHits() >= (repeat ? 16 : 10)) hub.stop()
   })
 
+  // After a re-sync listen ends: speed, call and response, clapping.
   useEffect(() => {
     if (!syncing || hub.active) return
     setSyncing(false)
@@ -91,7 +121,6 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
     const claps = last?.claps ?? null
     const clapRatio = prefs.settings.clapRatio ?? {}
 
-    // Call and response: same line twice, a solo voice then many voices, the same tune repeated.
     let repeatNow = repeat
     if (last && last.audio.length > SAMPLE_RATE * 3) {
       const cr = detectCallResponse(last.audio, SAMPLE_RATE, f.syncPasses())
@@ -105,29 +134,69 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
 
     const measured = f.measuredPace()
     if (measured) {
-      setPace(measured)
       notes.unshift(`In sync. Speed set to match the singers (${(measured / song.tempo).toFixed(1)}× usual).`)
-      // Remember how the words relate to the clapping, to follow the clapping next time.
-      if (claps?.perMin) setSettings({ clapRatio: { ...clapRatio, [song.id]: measured / claps.perMin }, tempos: { ...tempos, [song.id]: measured } })
+      setSettings({
+        tempos: { ...tempos, [song.id]: measured },
+        // Remember how the words relate to the clapping, to follow the clapping next time.
+        ...(claps?.perMin ? { clapRatio: { ...clapRatio, [song.id]: measured / claps.perMin } } : {}),
+      })
     } else if (claps?.perMin && clapRatio[song.id]) {
       const fromClaps = clapRatio[song.id] * claps.perMin
       setPace(fromClaps)
-      notes.unshift(`Speed set from the clapping (${claps.perMin} claps a minute, ${(fromClaps / song.tempo).toFixed(1)}× usual).`)
+      notes.unshift(`Speed set from the clapping (${claps.perMin} claps a minute).`)
     } else if (f.syncHits() > 0) {
-      notes.unshift('Moved to the line being sung. Speed unchanged: use Slower or Faster if needed.')
+      notes.unshift('Moved to the line being sung. Speed unchanged: use − or + if needed.')
     } else {
       notes.unshift(hub.error ? hub.error : "Couldn't hear the words clearly. Try again closer to the singers.")
     }
-    if (claps?.perMin && measured) notes.push(`Clapping at about ${claps.perMin} a minute: Jai filtered it out and will use it as a speed hint.`)
-    else if (claps && claps.claps >= 4 && !claps.perMin) notes.push('Filtered out the clapping.')
+    if (claps && claps.claps >= 4) notes.push('Clapping filtered out.')
     setToast(notes.join(' '))
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncing, hub.active])
 
-  const currentLine = useMemo(
-    () => song.lines.find((l) => l.words.some((w) => w.index === f.cursor))?.index ?? 0,
-    [song, f.cursor],
-  )
+  // Listening all song: every few seconds, match the singers' speed (from the words, or
+  // the clapping when the words aren't clear) and notice call and response.
+  const liveTick = useRef(0)
+  useEffect(() => {
+    if (!live) return
+    const id = window.setInterval(() => {
+      liveTick.current++
+      const measured = f.measuredPace(20000)
+      const claps = hub.clapStats()
+      const ratio = prefs.settings.clapRatio?.[song.id]
+      if (measured) {
+        // Move halfway towards the measured speed each time, so it settles smoothly.
+        if (Math.abs(measured / pace - 1) > 0.05) setPace(pace + (measured - pace) * 0.5)
+        if (claps?.perMin) setSettings({ clapRatio: { ...prefs.settings.clapRatio, [song.id]: measured / claps.perMin } })
+      } else if (claps?.perMin && ratio) {
+        const target = ratio * claps.perMin
+        if (Math.abs(target / pace - 1) > 0.05) setPace(pace + (target - pace) * 0.5)
+      }
+      if (liveTick.current % 3 === 0) {
+        const audio = hub.tuneAudio()
+        if (audio && audio.length > SAMPLE_RATE * 8) {
+          const cr = detectCallResponse(audio.slice(-SAMPLE_RATE * 16), SAMPLE_RATE, f.syncPasses(30))
+          if (cr.likely && !repeat) {
+            setRepeat(true)
+            setToast('This sounds like call and response, so "Repeat after leader" is now on.')
+          }
+          if (repeat && cr.turnNow) f.setTurn(cr.turnNow)
+        }
+      }
+    }, 4000)
+    return () => window.clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [live, pace, repeat, song.id])
+
+  // Listening all song: switch off a little after the last line.
+  useEffect(() => {
+    if (!live || f.cursor < song.words.length - 1) return
+    const t = window.setTimeout(() => {
+      hub.stop()
+      setToast('Song finished. Microphone off.')
+    }, 12000)
+    return () => window.clearTimeout(t)
+  }, [live, f.cursor, song, hub])
 
   // Keep the current line in the middle of the screen.
   useEffect(() => {
@@ -138,7 +207,8 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   // Keyboard and foot pedal: arrows / Page keys / space.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.target as HTMLElement)?.tagName === 'INPUT' || (e.target as HTMLElement)?.tagName === 'SELECT') return
+      const tag = (e.target as HTMLElement)?.tagName
+      if (tag === 'INPUT' || tag === 'SELECT' || tag === 'BUTTON') return
       if (e.key === 'ArrowRight' || e.key === ' ') f.step(1)
       else if (e.key === 'ArrowLeft') f.step(-1)
       else if (e.key === 'ArrowDown' || e.key === 'PageDown') f.stepLine(1)
@@ -153,91 +223,99 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   const fav = prefs.favorites.includes(song.id)
   const secondScript: Script | null = second !== 'none' && second !== script ? second : null
 
+  // The listen button in the dock, by the admin's listening mode.
+  let listenBtn
+  if (listenMode === 'continuous') {
+    listenBtn = live ? (
+      <button className="dock-btn live" onClick={() => hub.stop()}>
+        <StopIcon />
+        <span>Stop</span>
+      </button>
+    ) : (
+      <button className="dock-btn" onClick={startLive}>
+        <MicIcon />
+        <span>Listen along</span>
+      </button>
+    )
+  } else if (listenMode === 'hold') {
+    const down = (e: React.PointerEvent) => {
+      e.preventDefault()
+      ;(e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId)
+      holding.current = true
+      startSync(HOLD_MAX_MS)
+    }
+    const up = () => {
+      if (!holding.current) return
+      holding.current = false
+      hub.stop()
+    }
+    listenBtn = (
+      <button
+        className={`dock-btn hold ${syncing ? 'live' : ''}`}
+        onPointerDown={down}
+        onPointerUp={up}
+        onPointerCancel={up}
+        onContextMenu={(e) => e.preventDefault()}
+        onKeyDown={(e) => {
+          if ((e.key === ' ' || e.key === 'Enter') && !e.repeat) {
+            e.preventDefault()
+            holding.current = true
+            startSync(HOLD_MAX_MS)
+          }
+        }}
+        onKeyUp={(e) => (e.key === ' ' || e.key === 'Enter') && up()}
+      >
+        {syncing ? <MicIcon /> : <SyncIcon />}
+        <span>{syncing ? 'Listening' : 'Hold to re-sync'}</span>
+      </button>
+    )
+  } else {
+    listenBtn = (
+      <button className={`dock-btn ${syncing ? 'live' : ''}`} onClick={() => (syncing ? hub.stop() : startSync(repeat ? SYNC_REPEAT_MS : SYNC_MS))}>
+        {syncing ? <MicIcon /> : <SyncIcon />}
+        <span>{syncing ? (hub.secondsLeft > 0 ? `Listening ${hub.secondsLeft}` : 'Checking…') : 'Re-sync'}</span>
+      </button>
+    )
+  }
+
   return (
     <section className="karaoke" style={{ ['--scale' as string]: String(fontScale) }}>
-      <div className="k-head">
+      <header className="k-head">
         <a href="#/songs" className="icon-btn back" aria-label="Back to songs"><ChevronLeft /></a>
         <div className="k-title">
           <h1>{songTitle(song, script)}</h1>
-          <div className="song-meta">
+          <p className="song-meta">
             {script !== 'en' && <>{song.title.en} · </>}
-            {song.kind} · {song.deity} · {song.author}
-          </div>
+            {song.deity} {song.kind.toLowerCase()}
+          </p>
         </div>
         <button className={`icon-btn star ${fav ? 'on' : ''}`} onClick={() => toggleFavorite(song.id)} aria-label={fav ? 'Remove from favourites' : 'Add to favourites'} aria-pressed={fav}>
           <StarIcon on={fav} />
         </button>
+      </header>
+
+      <div className="k-tools">
+        <div className="seg" role="group" aria-label="How the words move">
+          {(['pace', 'tap'] as Mode[]).map((m) => (
+            <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)} aria-pressed={mode === m}>
+              {MODE_LABEL[m]}
+            </button>
+          ))}
+        </div>
+        <button className={`chip ${repeat ? 'on' : ''}`} onClick={() => setRepeat(!repeat)} aria-pressed={repeat} title="For songs where a leader sings each line and everyone repeats it">
+          <span className="dot" aria-hidden="true" />Repeat after leader
+        </button>
+        <button className={`chip ${showMeaning ? 'on' : ''}`} onClick={() => setShowMeaning(!showMeaning)} aria-pressed={showMeaning}>
+          <BookIcon />Meaning
+        </button>
+        <span className="k-tools-end">
+          <button className="chip icon" onClick={() => setSettings({ fontScale: Math.max(0.7, +(fontScale - 0.15).toFixed(2)) })} aria-label="Smaller lyrics">A−</button>
+          <button className="chip icon big-a" onClick={() => setSettings({ fontScale: Math.min(2.5, +(fontScale + 0.15).toFixed(2)) })} aria-label="Bigger lyrics">A+</button>
+          <button className="chip icon" onClick={() => f.jumpTo(0)} aria-label="Start over" title="Start over"><RestartIcon /></button>
+        </span>
       </div>
 
-      <div className="controls">
-        <div className="ctl-mode">
-          <span className="ctl-label">Move the words</span>
-          <div className="seg" role="group" aria-label="How the words move">
-            {(['pace', 'tap'] as Mode[]).map((m) => (
-              <button key={m} className={mode === m ? 'on' : ''} onClick={() => setMode(m)} aria-pressed={mode === m}>
-                {MODE_LABEL[m]}
-              </button>
-            ))}
-          </div>
-          <span className="ctl-help">{MODE_HELP[mode]}</span>
-        </div>
-
-        <div className="ctl-main">
-          {mode === 'pace' ? (
-            <>
-              <button className="big-btn" onClick={() => setPlaying(!playing)}>
-                {playing ? <PauseIcon /> : <PlayIcon />}
-                {playing ? 'Pause' : 'Play'}
-              </button>
-              <div className="speed" role="group" aria-label="Speed">
-                <button className="round" onClick={() => setPace(pace / 1.1)} aria-label="Slower">−</button>
-                <span className="speed-val">
-                  <b>{(pace / song.tempo).toFixed(1)}×</b>
-                  <small>{Math.abs(pace - song.tempo) < 0.01 ? 'usual speed' : <button className="link" onClick={() => setPace(song.tempo)}>back to usual</button>}</small>
-                </span>
-                <button className="round" onClick={() => setPace(pace * 1.1)} aria-label="Faster">+</button>
-              </div>
-              <button className={`big-btn soft sync ${syncing ? 'live' : ''}`} onClick={startSync}>
-                {syncing ? <MicIcon /> : <SyncIcon />}
-                {syncing ? (hub.secondsLeft > 0 ? `Listening ${hub.secondsLeft}` : 'Checking…') : 'Re-sync'}
-              </button>
-            </>
-          ) : (
-            <div className="tap-pair">
-              <button className="big-btn soft" onClick={() => f.stepLine(-1)}><ChevronUp />Back</button>
-              <button className="big-btn" onClick={() => f.stepLine(1)}>Next line<ChevronDown /></button>
-            </div>
-          )}
-        </div>
-
-        <div className="ctl-tools">
-          <div className="seg" role="group" aria-label="Lyrics size">
-            <button onClick={() => setSettings({ fontScale: Math.max(0.7, +(fontScale - 0.15).toFixed(2)) })} aria-label="Smaller lyrics">A−</button>
-            <button onClick={() => setSettings({ fontScale: Math.min(2.5, +(fontScale + 0.15).toFixed(2)) })} aria-label="Bigger lyrics" className="big-a">A+</button>
-          </div>
-          <button
-            className={`btn toggle ${repeat ? 'on' : ''}`}
-            onClick={() => setRepeat(!repeat)}
-            aria-pressed={repeat}
-            title="For songs where a leader sings each line and everyone repeats it"
-          >
-            <span className="dot" aria-hidden="true" />Repeat after leader
-          </button>
-          <button className="btn" onClick={() => f.jumpTo(0)} aria-label="Start over"><RestartIcon /><span>Start over</span></button>
-        </div>
-      </div>
-
-      {syncing && <p className="notice slim" role="status">Listening for a few seconds to find where the singers are and how fast they're going. The microphone turns off by itself.</p>}
-      {toast && <p className="notice slim toast" role="status">{toast}</p>}
-      <p className="fine tip">
-        Tip: tap any line to move the highlight there. Words drifting? Tap <b>Re-sync</b>.
-        {repeat && <> With <b>Repeat after leader</b> on, each line glows softly while the leader sings it, then lights up fully for everyone.</>}
-      </p>
-
-      <details className="meaning" open={showMeaning} onToggle={(e) => setShowMeaning((e.target as HTMLDetailsElement).open)}>
-        <summary>What this song means</summary>
-        <p>{song.meaning}</p>
-      </details>
+      {showMeaning && <p className="meaning">{song.meaning}</p>}
 
       <div className="sheet" ref={sheet}>
         {song.lines.map((line) => {
@@ -245,15 +323,11 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
           const state = line.index < currentLine ? 'past' : line.index === currentLine ? 'now' : 'next'
           const turnCls = repeat && state === 'now' ? `turn-${f.turn}` : ''
           return (
-            <div key={line.index} className={`line ${state} ${turnCls} ${line.refrain ? 'refrain' : ''} ${newStanza && line.index ? 'gap' : ''}`} data-line={line.index} onClick={() => f.jumpTo(line.words[0].index)}>
-              {turnCls && <div className="turn-badge" aria-live="polite">{f.turn === 'leader' ? 'Leader sings' : 'Everyone repeats'}</div>}
+            <div key={line.index} className={`line ${state} ${turnCls} ${line.refrain ? 'refrain' : ''} ${newStanza ? 'gap' : ''}`} data-line={line.index} onClick={() => f.jumpTo(line.words[0].index)}>
+              {turnCls && <div className="turn-badge">{f.turn === 'leader' ? 'Leader sings' : 'Everyone repeats'}</div>}
               <div className={`l1 s-${script}`}>
                 {line.words.map((w) => (
-                  <span
-                    key={w.index}
-                    className={`w ${w.index < f.cursor ? 'sung' : w.index === f.cursor ? 'cur' : ''}`}
-                    onClick={(e) => { e.stopPropagation(); f.jumpTo(w.index) }}
-                  >
+                  <span key={w.index} className={`w ${w.index < f.cursor ? 'sung' : w.index === f.cursor ? 'cur' : ''}`} onClick={(e) => { e.stopPropagation(); f.jumpTo(w.index) }}>
                     {w.text[script]}
                   </span>
                 ))}
@@ -272,15 +346,48 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
         })}
         <div className="end-pad" />
       </div>
+
+      <div className="dock" role="toolbar" aria-label="Sing-along controls">
+        {(toast || syncing || live) && (
+          <p className={`dock-note ${!toast && (live || syncing) ? 'listening' : ''}`} role="status">
+            {toast ??
+              (live
+                ? 'Listening along · speed adjusts by itself'
+                : listenMode === 'hold'
+                  ? 'Listening · let go when done'
+                  : 'Listening for a few seconds')}
+          </p>
+        )}
+        <div className="dock-row">
+          {mode === 'pace' ? (
+            <>
+              <div className="speed" role="group" aria-label="Speed">
+                <button className="round" onClick={() => setPace(pace / 1.1)} aria-label="Slower">−</button>
+                <button className="speed-val" onClick={() => setPace(song.tempo)} title="Back to usual speed">
+                  <b>{(pace / song.tempo).toFixed(1)}×</b>
+                  <small>{Math.abs(pace - song.tempo) < 0.01 ? 'usual' : 'reset'}</small>
+                </button>
+                <button className="round" onClick={() => setPace(pace * 1.1)} aria-label="Faster">+</button>
+              </div>
+              <button className="play" onClick={() => setPlaying(!playing)} aria-label={playing ? 'Pause' : 'Play'}>
+                {playing ? <PauseIcon /> : <PlayIcon />}
+              </button>
+              {listenBtn}
+            </>
+          ) : (
+            <>
+              <button className="dock-btn" onClick={() => f.stepLine(-1)}><ChevronUp /><span>Back</span></button>
+              <button className="play wide" onClick={() => f.stepLine(1)}>
+                <span>Next line</span>
+                <ChevronDown />
+              </button>
+              {listenBtn}
+            </>
+          )}
+        </div>
+      </div>
     </section>
   )
 }
 
-const SYNC_MS = 8000
-const SYNC_REPEAT_MS = 11000
-
-const MODE_LABEL: Record<Mode, string> = { pace: 'Automatically', tap: 'By tapping' }
-const MODE_HELP: Record<Mode, string> = {
-  pace: "Words move at this song's usual speed. Adjust it, or Re-sync with the singers.",
-  tap: 'Tap any line, or use the buttons or arrow keys.',
-}
+const MODE_LABEL: Record<Mode, string> = { pace: 'Auto', tap: 'By tapping' }

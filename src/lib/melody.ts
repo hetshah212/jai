@@ -174,6 +174,8 @@ export interface MelodyRef {
   contour: number[] // semitones at CONTOUR_FPS
   seconds: number
   added: string
+  /** Shazam-style fingerprint of the same recording (fingerprint.ts, packed), if made. */
+  print?: number[]
 }
 
 export interface MelodyMatch {

@@ -8,9 +8,11 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node scripts/check-songs.mjs && tsx tests/match.test.ts && tsx tests/melody.test.ts && tsx tests/clap.test.ts && tsx tests/callResponse.test.ts"
+    "test": "node scripts/check-songs.mjs && tsx tests/match.test.ts && tsx tests/melody.test.ts && tsx tests/clap.test.ts && tsx tests/callResponse.test.ts && tsx tests/fingerprint.test.ts"
   },
   "dependencies": {
+    "@fontsource/mukta": "^5.3.1",
+    "@fontsource/mukta-vaani": "^5.3.1",
     "@sapphi-red/web-noise-suppressor": "^0.4.2",
     "@supabase/supabase-js": "^2.120.0",
     "react": "^19.3.1",

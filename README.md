@@ -1,6 +1,19 @@
 # Jai · bhajan sing-along
 
-Jai listens to people singing bhajans and aartis, recognises the song from its words, and shows the lyrics karaoke-style with the current word highlighted. Lyrics show in Hindi (Devanagari), Gujarati and English letters.
+Jai listens to people singing bhajans and aartis, recognises the song, and shows the lyrics karaoke-style with the current word highlighted. Lyrics show in Hindi (Devanagari), Gujarati and English letters.
+
+**Free to run.** Everything runs on the phone; no AI service or per-use cost:
+
+- **Shazam-style fingerprints** (`src/lib/fingerprint.ts`): recognises a known recording (for example a recorded aarti played on the temple speakers) in a few seconds, and where in it we are.
+- **Tune matching** (`src/lib/melody.ts`): recognises live singing by its melody, in any key and at any speed.
+- **Words**: the browser's own speech recognition (free), matched phonetically to the lyrics.
+- **Clapping filter** (`src/lib/clap.ts`) and **call-and-response detection** (`src/lib/callResponse.ts`).
+
+Paid Whisper speech-to-text still exists as an optional admin switch (off by default).
+
+**Listening modes** (Admin → Listening): *Tap to listen* (12 seconds), *Press and hold* (listen while held, let go after Success), or *Listen all song* (the microphone stays on and keeps the highlight and speed with the singers until Stop).
+
+**Reference recordings** (Admin → Reference recordings): upload 2–3 recordings per song. Each one teaches Jai the tune and makes a fingerprint of that exact recording.
 
 ## Run it
 
@@ -8,12 +21,16 @@ Jai listens to people singing bhajans and aartis, recognises the song from its w
 npm install
 npm run dev        # http://localhost:5173
 npm run build      # static site in dist/
-npm test           # lyric checks + song-identification tests
+npm test           # lyrics, identification, tune, clapping, call-and-response and fingerprint tests
 ```
 
-Listening uses the browser's built-in speech recognition: Chrome, Edge and Safari support it, Firefox does not. It needs HTTPS (or localhost) and microphone permission. Without it, the type-in box, the song list and Pace/Tap modes still work.
+## Deploy (free)
 
-## AI listening (for crowd singing)
+It is a static site, so any static host works. With Netlify: Add new site → Import an existing project → GitHub → pick this repository → Deploy (the settings come from `netlify.toml`). Vercel works the same way (`vercel.json`). The microphone needs HTTPS, which both give you.
+
+Listening for words uses the browser's built-in speech recognition: Chrome, Edge and Safari support it, Firefox does not. Tune and fingerprint matching work in every modern browser.
+
+## Optional paid AI listening (off by default)
 
 Crowd singing is hard for ordinary speech recognition, so Jai has an AI listening engine:
 

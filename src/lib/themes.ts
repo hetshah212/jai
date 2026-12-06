@@ -14,7 +14,7 @@ export interface Theme extends Palette {
 }
 
 export const THEMES: Theme[] = [
-  { id: 'marigold', name: 'Marigold', bg: '#fffaf2', text: '#2b1b12', accent: '#d9540b', highlight: '#ffc93c' },
+  { id: 'marigold', name: 'Marigold', bg: '#ffffff', text: '#2a1410', accent: '#e2570a', highlight: '#ffbe2e' },
   { id: 'night', name: 'Diya night', bg: '#160d0a', text: '#f7ece2', accent: '#ff9933', highlight: '#ffd36b' },
   { id: 'peacock', name: 'Peacock', bg: '#0b2230', text: '#e9f4f4', accent: '#2bb5a8', highlight: '#f5c542' },
   { id: 'lotus', name: 'Lotus', bg: '#fff5f7', text: '#3a1626', accent: '#c2306b', highlight: '#ffb3cc' },

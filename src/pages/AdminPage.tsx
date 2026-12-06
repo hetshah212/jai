@@ -5,6 +5,8 @@ import { cloudAuth, LOCAL_USERS, supabase, type LocalUserRow } from '../lib/acco
 import { cloudAsrConfigured } from '../lib/asr'
 import { BUILT_IN_IDS, CUSTOM_SONGS_KEY, readCustomSongs, SONGS, SONGS_BY_ID } from '../lib/library'
 import { processFile, SAMPLE_RATE } from '../lib/audio'
+import { LISTEN_MODES, saveConfig, useConfig } from '../lib/config'
+import { fingerprint, packPrint } from '../lib/fingerprint'
 import { contourOf, type MelodyRef } from '../lib/melody'
 import { addRef, deleteRef, exportRefs, importRefs, useRefs } from '../lib/refStore'
 import { splitWords } from '../lib/script'
@@ -12,11 +14,12 @@ import { SONG_SOURCES, type SongSource } from '../data/songs'
 import { go } from '../lib/route'
 import LabPage from './LabPage'
 
-type Tab = 'overview' | 'songs' | 'tunes' | 'lab' | 'users' | 'account'
+type Tab = 'overview' | 'listening' | 'songs' | 'tunes' | 'lab' | 'users' | 'account'
 const TABS: { id: Tab; label: string }[] = [
   { id: 'overview', label: 'Overview' },
+  { id: 'listening', label: 'Listening' },
   { id: 'songs', label: 'Songs & lyrics' },
-  { id: 'tunes', label: 'Tune references' },
+  { id: 'tunes', label: 'Reference recordings' },
   { id: 'lab', label: 'Test lab' },
   { id: 'users', label: 'Users' },
   { id: 'account', label: 'Admin password' },
@@ -48,6 +51,7 @@ export default function AdminPage({ tab }: { tab?: string }) {
         ))}
       </nav>
       {current === 'overview' && <Overview />}
+      {current === 'listening' && <ListeningAdmin />}
       {current === 'songs' && <SongsAdmin />}
       {current === 'tunes' && <TunesAdmin />}
       {current === 'lab' && <LabPage />}
@@ -121,6 +125,7 @@ function ChangePassword({ username, forced, onDone }: { username: string; forced
 }
 
 function Overview() {
+  const config = useConfig()
   const refs = useRefs()
   const custom = readCustomSongs()
   const perSong = (id: string) => refs.filter((r) => r.songId === id).length
@@ -128,17 +133,56 @@ function Overview() {
   return (
     <div className="admin-grid">
       <div className="card stat-card"><small>Songs</small><b>{SONGS.length}</b><span className="fine">{custom.songs.length} edited or added here</span></div>
-      <div className="card stat-card"><small>Songs with 2+ tune references</small><b>{ready} of {SONGS.length}</b><span className="fine">{refs.length} references in total</span></div>
-      <div className="card stat-card"><small>AI listening</small><b>{cloudAsrConfigured ? 'Connected' : 'Not connected'}</b><span className="fine">{cloudAsrConfigured ? 'Whisper via the listening server' : 'Using basic browser recognition'}</span></div>
+      <div className="card stat-card"><small>Songs with 2+ reference recordings</small><b>{ready} of {SONGS.length}</b><span className="fine">{refs.length} references in total</span></div>
+      <div className="card stat-card"><small>Listening</small><b>{LISTEN_MODES.find((m) => m.id === config.listenMode)?.name}</b><span className="fine">{config.cloudAi && cloudAsrConfigured ? 'Paid AI words on' : 'Free: everything on the phone'}</span></div>
       <div className="card stat-card"><small>Accounts</small><b>{cloudAuth ? 'Supabase' : 'Demo (this device)'}</b><span className="fine">{cloudAuth ? 'Synced across devices' : 'Connect Supabase to sync'}</span></div>
       <div className="card wide">
         <h2>Before going public</h2>
         <ul className="plain checklist">
           <li>Move admin sign-in to the server (the login here is for testing only).</li>
           <li>Have a pandit check every song's lyrics.</li>
-          <li>Add 2–3 tune references for every song.</li>
-          <li>Connect AI listening and accounts (Supabase), and test in a real temple.</li>
+          <li>Add 2–3 reference recordings for every song.</li>
+          <li>Connect accounts (Supabase) and test in a real temple.</li>
         </ul>
+      </div>
+    </div>
+  )
+}
+
+/* ---------------- Listening ---------------- */
+
+function ListeningAdmin() {
+  const config = useConfig()
+  return (
+    <div className="lab">
+      <div className="card form">
+        <h2>How the Listen button works</h2>
+        <p className="fine">This applies to everyone using the app.</p>
+        <div className="mode-pick" role="radiogroup" aria-label="Listening mode">
+          {LISTEN_MODES.map((m) => (
+            <label key={m.id} className={`mode-opt ${config.listenMode === m.id ? 'on' : ''}`}>
+              <input type="radio" name="listen-mode" checked={config.listenMode === m.id} onChange={() => saveConfig({ listenMode: m.id })} />
+              <span>
+                <b>{m.name}</b>
+                <span className="fine">{m.help}</span>
+              </span>
+            </label>
+          ))}
+        </div>
+      </div>
+      <div className="card form">
+        <h2>Free or paid listening</h2>
+        <p className="fine">
+          By default Jai costs nothing to run. On the phone it matches the tune, recognises recordings played on speakers (like Shazam), filters clapping and uses the
+          browser's own free speech recognition for the words.
+        </p>
+        <label className="check">
+          <input type="checkbox" checked={config.cloudAi} disabled={!cloudAsrConfigured} onChange={(e) => saveConfig({ cloudAi: e.target.checked })} />
+          <span>
+            <b>Use paid AI for the words (Whisper)</b>: hears crowd singing better, about $0.0005 per song.
+            {!cloudAsrConfigured && ' Needs the listening server to be set up first.'}
+          </span>
+        </label>
       </div>
     </div>
   )
@@ -308,6 +352,9 @@ function TunesAdmin() {
         setStatus(`Reading the tune of ${f.name} (${i + 1} of ${files.length})…`)
         const { raw } = await processFile(f, false, 600)
         const contour = contourOf(raw, SAMPLE_RATE)
+        setStatus(`Making the Shazam-style fingerprint of ${f.name}…`)
+        await new Promise((r) => setTimeout(r, 0))
+        const print = packPrint(fingerprint(raw, SAMPLE_RATE))
         if (contour.length < 50) {
           setStatus(`${f.name}: not enough clear singing to learn the tune.`)
           continue
@@ -317,12 +364,13 @@ function TunesAdmin() {
           songId,
           name: label || f.name.replace(/\.[^.]+$/, ''),
           contour: Array.from(contour, (v) => Math.round(v * 10) / 10),
-          seconds: Math.round(raw.length / SAMPLE_RATE),
+          seconds: raw.length / SAMPLE_RATE,
           added: new Date().toISOString(),
+          print,
         }
         await addRef(ref)
       }
-      setStatus(`Added. Jai can now recognise ${SONGS_BY_ID.get(songId)?.title.en} by its tune.`)
+      setStatus(`Added. Jai can now recognise ${SONGS_BY_ID.get(songId)?.title.en} by its tune, and this exact recording when it is played.`)
       setFiles([])
       setLabel('')
     } catch (e) {
@@ -335,8 +383,12 @@ function TunesAdmin() {
   return (
     <div className="lab">
       <div className="card form">
-        <h2>Add tune references</h2>
-        <p className="fine">Upload 2–3 recordings of each song, ideally from different temples or singers, so Jai learns the tune and can recognise it even when the words aren't clear. Use your own recordings or ones you have permission to use. Jai keeps only the tune's shape, not the audio.</p>
+        <h2>Add reference recordings</h2>
+        <p className="fine">
+          Upload 2–3 recordings of each song, ideally from different temples or singers. From each one Jai learns the tune (to recognise live singing even when the words
+          aren't clear) and makes a Shazam-style fingerprint (to recognise that exact recording instantly when a temple plays it on speakers). Use your own
+          recordings or ones you have permission to use. Jai keeps only the tune's shape and the fingerprint, not the audio.
+        </p>
         <label>
           Song
           <select value={songId} onChange={(e) => setSongId(e.target.value)}>
@@ -353,7 +405,7 @@ function TunesAdmin() {
       </div>
 
       <div className="card">
-        <h2>References by song</h2>
+        <h2>Recordings by song</h2>
         <ul className="plain admin-list">
           {SONGS.map((s) => {
             const mine = refs.filter((r) => r.songId === s.id)
@@ -366,7 +418,7 @@ function TunesAdmin() {
                 <span className="ref-items">
                   {mine.map((r) => (
                     <span key={r.id} className="chip small">
-                      {r.name} · {Math.round(r.seconds / 60) || '<1'} min
+                      {r.name} · {Math.round(r.seconds / 60) || '<1'} min{r.print?.length ? '' : ' · tune only'}
                       <button aria-label={`Delete ${r.name}`} onClick={() => deleteRef(r.id)}>×</button>
                     </span>
                   ))}

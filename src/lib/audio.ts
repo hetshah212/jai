@@ -76,30 +76,46 @@ async function chain(ctx: BaseAudioContext, input: AudioNode, clean: boolean, cl
   return { filtered, out: nn, claps: () => latest }
 }
 
+/** Records what reaches `from`, keeping only the last KEEP_SECONDS (so listening for a whole
+ *  song never fills the phone's memory). `dropped()` counts samples let go from the start. */
+const KEEP_SECONDS = 40
+
 function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode) {
   const rec = new AudioWorkletNode(ctx, 'jai-recorder')
   const chunks: Float32Array[] = []
   let total = 0
+  let dropped = 0
   rec.port.onmessage = (e) => {
-    chunks.push(e.data as Float32Array)
-    total += (e.data as Float32Array).length
+    const c = e.data as Float32Array
+    chunks.push(c)
+    total += c.length
+    while (total - chunks[0].length >= KEEP_SECONDS * SAMPLE_RATE) {
+      const old = chunks.shift()!
+      total -= old.length
+      dropped += old.length
+    }
   }
   from.connect(rec)
   rec.connect(sink)
-  return () => {
-    const all = new Float32Array(total)
-    let o = 0
-    for (const c of chunks) {
-      all.set(c, o)
-      o += c.length
-    }
-    return all
+  return {
+    samples: () => {
+      const all = new Float32Array(total)
+      let o = 0
+      for (const c of chunks) {
+        all.set(c, o)
+        o += c.length
+      }
+      return all
+    },
+    dropped: () => dropped,
   }
 }
 
 export interface LiveRecording {
-  /** Audio captured so far through the AI cleanup (16 kHz mono), for speech-to-text. */
+  /** The last 40 seconds through the AI cleanup (16 kHz mono), for speech-to-text. */
   samples(): Float32Array
+  /** Samples of `samples()` already let go from the start (to count positions in the whole listen). */
+  dropped(): number
   /** The same audio with only the low-cut filter, for pitch (tune) tracking. */
   rawSamples(): Float32Array
   /** What the clapping filter has learned so far (null until it reports). */
@@ -122,12 +138,13 @@ export async function recordMic(clean: boolean): Promise<LiveRecording> {
   const mute = ctx.createGain()
   mute.gain.value = 0
   mute.connect(ctx.destination)
-  const cleanSamples = collector(ctx, out, mute)
-  const rawSamples = clean ? collector(ctx, filtered, mute) : cleanSamples
+  const cleanRec = collector(ctx, out, mute)
+  const rawRec = clean ? collector(ctx, filtered, mute) : cleanRec
   return {
     startedAt: performance.now(),
-    samples: cleanSamples,
-    rawSamples,
+    samples: cleanRec.samples,
+    dropped: cleanRec.dropped,
+    rawSamples: rawRec.samples,
     clapStats: claps,
     stop() {
       stream.getTracks().forEach((t) => t.stop())

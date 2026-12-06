@@ -1,15 +1,18 @@
-// App-wide listening. The microphone is only ever on for a short, timed listen
-// (identify a song, or re-sync the highlight), then it switches off by itself.
+// App-wide listening. The microphone is on only while listening: a timed listen (tap), while
+// the button is held (hold), or for the whole song until Stop (continuous).
 //
-// Two engines:
-//  - "ai": the phone records through AI noise cleanup and sends short clips to Whisper
-//    (via Jai's server). Returns words with timestamps. Best for crowd singing.
-//  - "basic": the browser's own speech recognition. Free, but weaker on singing.
+// Free by default, everything on the phone:
+//  - the phone records the sound (low-cut and clapping filter) for tune matching and
+//    Shazam-style fingerprints, which run on the phone;
+//  - words come from the browser's own speech recognition, which costs nothing.
+// Optional, paid (admin switch, off by default): "ai" sends short clips through Jai's server
+// to Whisper, which hears crowd singing better.
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react'
 import { useSpeech } from './speech'
 import { useAccount } from './account'
 import { recordMic, rms, SAMPLE_RATE, type ClapStats, type LiveRecording } from './audio'
 import { cloudAsrConfigured, promptFor, transcribe, type AsrLang } from './asr'
+import { readConfig, useConfig } from './config'
 
 /** Heard words, oldest first. `times` (performance.now() ms when each word was sung) comes with the AI engine. */
 type Handler = (words: string[], times?: number[]) => void
@@ -21,7 +24,7 @@ const SILENCE_RMS = 0.004 // quieter clips are not sent (no cost for silence)
 
 interface ListenOptions {
   prompt?: string
-  /** Also record audio for tune matching (even with the basic engine). */
+  /** Record the sound for tune matching, fingerprints and clapping (default on). */
   tune?: boolean
 }
 
@@ -54,15 +57,16 @@ export interface LastListen {
 
 const Ctx = createContext<Hub | null>(null)
 
-export function effectiveEngine(choice: string | undefined): Engine {
-  if (choice === 'basic') return 'basic'
-  if (choice === 'ai') return 'ai'
-  return cloudAsrConfigured ? 'ai' : 'basic'
+/** The paid AI engine runs only when the admin has switched it on and the server is set up. */
+export function effectiveEngine(choice: string | undefined, cloudAi = readConfig().cloudAi): Engine {
+  if (!cloudAi || !cloudAsrConfigured || choice === 'basic') return 'basic'
+  return 'ai'
 }
 
 export function HubProvider({ children }: { children: ReactNode }) {
   const { prefs } = useAccount()
-  const engine = effectiveEngine(prefs.settings.engine)
+  const config = useConfig()
+  const engine = effectiveEngine(prefs.settings.engine, config.cloudAi)
   const lang = prefs.settings.listenLang
   const handlers = useRef(new Set<Handler>())
   const [typed, setTyped] = useState('')
@@ -92,11 +96,14 @@ export function HubProvider({ children }: { children: ReactNode }) {
     async (final: boolean) => {
       const r = rec.current
       if (!r || (inflight.current && !final)) return
+      // Positions count from the start of the listen; the recorder keeps only the last 40 s.
       const all = r.samples()
-      const from = Math.max(0, sent.current - Math.round(OVERLAP_S * SAMPLE_RATE))
-      if (all.length - sent.current < SAMPLE_RATE * 1.2) return
-      const clip = all.slice(from)
-      sent.current = all.length
+      const base0 = r.dropped()
+      const end = base0 + all.length
+      const from = Math.max(base0, sent.current - Math.round(OVERLAP_S * SAMPLE_RATE))
+      if (end - sent.current < SAMPLE_RATE * 1.2) return
+      const clip = all.slice(from - base0)
+      sent.current = end
       if (rms(clip) < SILENCE_RMS) return
       const my = session.current
       inflight.current = true
@@ -191,7 +198,8 @@ export function HubProvider({ children }: { children: ReactNode }) {
           })
       } else {
         speechStart()
-        if (opts?.tune) {
+        // Also record the sound, for tune matching, fingerprints and clapping (all on the phone).
+        if (opts?.tune !== false) {
           recordMic(false)
             .then((r) => {
               rec.current = r

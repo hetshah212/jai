@@ -42,7 +42,7 @@ export const DEFAULT_PREFS: Prefs = {
     fontScale: 1,
     listenLang: 'hi-IN',
     theme: 'marigold',
-    custom: { bg: '#fffaf2', text: '#2b1b12', accent: '#d9540b', highlight: '#ffc93c' },
+    custom: { bg: '#ffffff', text: '#2a1410', accent: '#e2570a', highlight: '#ffbe2e' },
     uiScale: 1,
     tempos: {},
     engine: 'auto',
