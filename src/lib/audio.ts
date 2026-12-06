@@ -184,11 +184,13 @@ export function unlockAudio(): AudioContext | null {
 }
 
 /** Opens the mic: a plain mono stream, falling back to no options for browsers that refuse them. */
-async function openMic(clean: boolean): Promise<MediaStream> {
+async function openMic(): Promise<MediaStream> {
   if (!navigator.mediaDevices?.getUserMedia) throw Object.assign(new Error('This browser has no microphone access. Open the site in Safari or Chrome, over https.'), { name: 'NoMic' })
   try {
     return await navigator.mediaDevices.getUserMedia({
-      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: !clean, autoGainControl: true },
+      // No phone "voice call" processing: it squashes singing and music to near silence.
+      // Jai brings the level up itself (see autoGain).
+      audio: { channelCount: 1, echoCancellation: false, noiseSuppression: false, autoGainControl: false },
     })
   } catch (e) {
     if ((e as Error).name === 'NotAllowedError') throw e
@@ -196,16 +198,59 @@ async function openMic(clean: boolean): Promise<MediaStream> {
   }
 }
 
+/** Automatic volume: phone microphones give singing across a room at a very low level, which
+ *  the tune and fingerprint matching would treat as silence. This brings it up to a steady
+ *  working level (up to 60 times louder), quickly turning down for loud moments so nothing
+ *  distorts, and slowly turning up again. Pure silence is not boosted. */
+const AGC_TARGET = 0.1
+const AGC_MAX = 60
+const AGC_NOISE = 0.0002
+
+function autoGain(ctx: AudioContext, src: AudioNode) {
+  const gain = ctx.createGain()
+  const meter = ctx.createAnalyser()
+  meter.fftSize = 2048
+  src.connect(meter)
+  src.connect(gain)
+  const buf = new Float32Array(meter.fftSize)
+  let g = 8 // a sensible start for a phone mic, so the first seconds aren't wasted
+  gain.gain.value = g
+  const id = window.setInterval(() => {
+    meter.getFloatTimeDomainData(buf)
+    let sq = 0
+    for (let i = 0; i < buf.length; i++) sq += buf[i] * buf[i]
+    const r = Math.sqrt(sq / buf.length)
+    if (r < AGC_NOISE) return
+    const want = Math.max(1, Math.min(AGC_MAX, AGC_TARGET / r))
+    // Down fast (in about a tenth of a second), up slowly (over a couple of seconds).
+    const down = want < g
+    g = down ? want : g + (want - g) * 0.08
+    gain.gain.setTargetAtTime(g, ctx.currentTime, down ? 0.03 : 0.3)
+  }, 100)
+  return {
+    node: gain as AudioNode,
+    stop() {
+      window.clearInterval(id)
+      try {
+        src.disconnect(meter)
+      } catch {
+        /* already gone */
+      }
+    },
+  }
+}
+
 /** Opens the mic and records through the cleanup chain until stop() is called. */
 export async function recordMic(clean: boolean): Promise<LiveRecording> {
-  const stream = await openMic(clean)
+  const stream = await openMic()
   // The paid AI cleanup needs a 16 kHz engine of its own; everything else uses the shared one.
   const own = clean ? new AudioContext({ sampleRate: SAMPLE_RATE }) : null
   const ctx = own ?? unlockAudio() ?? new AudioContext()
   if (ctx.state !== 'running') await Promise.race([ctx.resume(), new Promise((r) => setTimeout(r, 800))])
   await prepare(ctx, clean)
   const src = ctx.createMediaStreamSource(stream)
-  const { filtered, out, claps } = await chain(ctx, src, clean)
+  const agc = autoGain(ctx, src)
+  const { filtered, out, claps } = await chain(ctx, agc.node, clean)
   // Keep the graph pulling without making sound.
   const mute = ctx.createGain()
   mute.gain.value = 0
@@ -230,6 +275,7 @@ export async function recordMic(clean: boolean): Promise<LiveRecording> {
     clapStats: claps,
     stop() {
       stream.getTracks().forEach((t) => t.stop())
+      agc.stop()
       try {
         src.disconnect()
         cleanRec.node.port.onmessage = null

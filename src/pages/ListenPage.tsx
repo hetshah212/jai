@@ -374,7 +374,7 @@ export default function ListenPage() {
 
 /** Why a listen found nothing, in plain words. */
 function missedReason(loudest: number, heardWords: boolean, transcript: string, refs: number): string {
-  if (loudest < 0.004 && !heardWords) return "Jai didn't hear any sound. Check that nothing covers the microphone at the bottom of the phone, and that the singing is loud enough where you are."
+  if (loudest < 0.002 && !heardWords) return "Jai didn't hear any sound. Check that nothing covers the microphone at the bottom of the phone, and that the singing is loud enough where you are."
   if (heardWords) return `Jai heard “${transcript.split(/\s+/).slice(-8).join(' ')}”, but that doesn't match any song in the list yet. Try again when the main lines are being sung.`
   if (!refs) return 'Jai heard sound but couldn\'t make out any words. There are no reference recordings yet, so it can\'t match the tune either. Ask your admin to add some under Admin → Reference recordings.'
   return "Jai heard sound but couldn't make out the words or match the tune yet."
@@ -384,7 +384,7 @@ function missedReason(loudest: number, heardWords: boolean, transcript: string, 
 function ListenStatus({ level, seconds, refs }: { level: number; seconds: number; refs: number }) {
   const hub = useHub()
   const pct = Math.min(100, Math.round(Math.sqrt(Math.min(1, level / 0.15)) * 100))
-  const quiet = hub.mic === 'on' && level < 0.004 && seconds > 2.5
+  const quiet = hub.mic === 'on' && level < 0.002 && seconds > 3.5
   const micText =
     hub.mic === 'error'
       ? hub.micError
