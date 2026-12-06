@@ -1,6 +1,7 @@
 // Lining up heard words with a song's lyrics. Shared by live re-sync and the Test lab.
 import type { Song } from './library'
 import { keysMatch } from './script'
+import { align, heardSounds, perfect, songSounds } from './phonetic'
 
 export const LINE_END_PAUSE = 1.8 // a line's last word is held this many beats
 export const MIN_RATE = 0.4
@@ -72,4 +73,23 @@ export function paceFromBeats(points: { t: number; beat: number }[]): number | n
   if (den <= 0) return null
   const r = num / den
   return Math.max(MIN_RATE, Math.min(MAX_RATE, Math.round(r * 100) / 100))
+}
+
+/** Where are the singers now, from the last few heard words (phonetic keys, oldest first)?
+ *  Lines up their sounds with the song (phonetic.ts), preferring the next few lines after the
+ *  highlight and the refrain, which can come back at any time. Returns -1 if unsure. */
+export function findHitSounds(song: Song, cursor: number, keys: string[]): number {
+  const q = heardSounds(keys.filter(Boolean).slice(-6), 26)
+  if (q.length < 5) return -1
+  const words = song.words
+  const near = (w: number) => {
+    const d = w - cursor
+    if (d >= -8 && d <= 28) return 0
+    const far = d < 0 ? -d - 8 : d - 28
+    const refrain = song.lines[words[w].line]?.refrain
+    return -Math.min(refrain ? 2 : 6, far * (refrain ? 0.05 : 0.2))
+  }
+  const a = align(q, songSounds(song), 0, undefined, near)
+  if (a.end < 0 || a.score < Math.max(9, perfect(q) * 0.45)) return -1
+  return a.end
 }

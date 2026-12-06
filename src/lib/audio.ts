@@ -100,7 +100,7 @@ async function chain(ctx: BaseAudioContext, input: AudioNode, clean: boolean, cl
  *  song never fills the phone's memory). `dropped()` counts samples let go from the start. */
 const KEEP_SECONDS = 40
 
-function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode) {
+function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode, keep = KEEP_SECONDS) {
   const rec = new AudioWorkletNode(ctx, 'jai-recorder', { processorOptions: { rate: SAMPLE_RATE } })
   const chunks: Float32Array[] = []
   let total = 0
@@ -115,7 +115,7 @@ function collector(ctx: AudioContext, from: AudioNode, sink: AudioNode) {
     let sq = 0
     for (let i = 0; i < c.length; i++) sq += c[i] * c[i]
     level = level * 0.9 + Math.sqrt(sq / c.length) * 0.1
-    while (total - chunks[0].length >= KEEP_SECONDS * SAMPLE_RATE) {
+    while (total - chunks[0].length >= keep * SAMPLE_RATE) {
       const old = chunks.shift()!
       total -= old.length
       dropped += old.length
@@ -241,7 +241,7 @@ function autoGain(ctx: AudioContext, src: AudioNode) {
 }
 
 /** Opens the mic and records through the cleanup chain until stop() is called. */
-export async function recordMic(clean: boolean): Promise<LiveRecording> {
+export async function recordMic(clean: boolean, keepSeconds = KEEP_SECONDS): Promise<LiveRecording> {
   const stream = await openMic()
   // The paid AI cleanup needs a 16 kHz engine of its own; everything else uses the shared one.
   const own = clean ? new AudioContext({ sampleRate: SAMPLE_RATE }) : null
@@ -264,8 +264,8 @@ export async function recordMic(clean: boolean): Promise<LiveRecording> {
     from.connect(lp)
     return lp
   }
-  const cleanRec = collector(ctx, antiAlias(out), mute)
-  const rawRec = clean ? collector(ctx, antiAlias(filtered), mute) : cleanRec
+  const cleanRec = collector(ctx, antiAlias(out), mute, keepSeconds)
+  const rawRec = clean ? collector(ctx, antiAlias(filtered), mute, keepSeconds) : cleanRec
   return {
     startedAt: performance.now(),
     samples: cleanRec.samples,

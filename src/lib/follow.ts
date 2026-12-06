@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Song } from './library'
 import { phoneticKey } from './script'
-import { beatsBetween, findHit, paceFromBeats, paceFromHits, LINE_END_PAUSE, type Hit } from './align'
+import { beatsBetween, findHitSounds, paceFromBeats, paceFromHits, LINE_END_PAUSE, type Hit } from './align'
 import type { Turn, WordPass } from './callResponse'
 
 export { MIN_RATE, MAX_RATE, LINE_END_PAUSE } from './align'
@@ -76,8 +76,9 @@ export function useFollower(song: Song, mode: Mode, pace: number, playing: boole
       for (let k = 0; k < raw.length; k++) {
         const key = phoneticKey(raw[k])
         if (!key) continue
-        recent.current = [...recent.current, key].slice(-4)
-        const hit = findHit(song, cur.current, key, recent.current, repeatRef.current)
+        recent.current = [...recent.current, key].slice(-8)
+        // Line up the last few heard words, as sounds, with the next lines and the refrain.
+        const hit = findHitSounds(song, cur.current, recent.current)
         if (hit < 0) continue
         const prevLine = words[cur.current].line
         const line = words[hit].line
@@ -108,6 +109,23 @@ export function useFollower(song: Song, mode: Mode, pace: number, playing: boole
           pos++
         }
       }
+      setCursor(pos)
+    },
+    [song, setCursor, setTurn],
+  )
+
+  /** The tune or the recording says the singers are at word `pos` now. */
+  const onPlace = useCallback(
+    (pos: number) => {
+      if (pos < 0 || pos >= song.words.length) return
+      const t = performance.now()
+      hits.current.push({ pos, t, turn: turnRef.current })
+      passes.current.push({ line: song.words[pos].line, pos })
+      if (hits.current.length > 300) hits.current.splice(0, 100)
+      if (passes.current.length > 300) passes.current.splice(0, 100)
+      // Small differences are just timing wobble: leave the highlight moving smoothly.
+      if (Math.abs(pos - cur.current) <= 1) return
+      if (repeatRef.current && song.words[pos].line !== song.words[cur.current].line) setTurn('leader')
       setCursor(pos)
     },
     [song, setCursor, setTurn],
@@ -187,5 +205,5 @@ export function useFollower(song: Song, mode: Mode, pace: number, playing: boole
     [song, setCursor, setTurn, jumpTo],
   )
 
-  return { cursor, turn, setTurn, onHeard, jumpTo, step, stepLine, beginSync, syncHits, syncPasses, measuredPace }
+  return { cursor, turn, setTurn, onHeard, onPlace, jumpTo, step, stepLine, beginSync, syncHits, syncPasses, measuredPace }
 }

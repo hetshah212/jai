@@ -1,6 +1,6 @@
 // Synthetic check of tune matching: 10 made-up "songs", references sung in one key and speed,
 // queries in a different key, 0.8–1.25× speed, an octave apart, with drone and noise.
-import { contourOf, matchMelody, melodyConfident, melodyLikely, type MelodyRef } from '../src/lib/melody'
+import { contourOf, contourTimed, followTune, matchMelody, melodyConfident, melodyLikely, wordAtTime, type MelodyRef } from '../src/lib/melody'
 
 const SR = 16000
 let seed = 7
@@ -68,4 +68,31 @@ for (let k = 0; k < 5; k++) {
   console.log('unknown ratio', (m[1].cost / Math.max(0.01, m[0].cost)).toFixed(1), 'best', m[0]?.cost.toFixed(2), m[1]?.cost.toFixed(2), melodyLikely(m) ? '(likely!)' : '')
 }
 console.log(`top-1 ${ok}/${total}, confident ${conf}/${total}, false confident ${falsePos}/5, ${((performance.now() - t0) / (total + 5)).toFixed(0)} ms per query`)
-process.exit(ok / total >= 0.9 && falsePos === 0 ? 0 : 1)
+
+// Following a known song by its tune: a reference with line marks every 7 notes; the crowd
+// sings from somewhere in the middle, faster and in another key. Does Jai land on the right line?
+let followOk = 0, followN = 0
+const lineWords = Array.from({ length: 10 }, (_, l) => ({ words: Array.from({ length: 4 }, (_, w) => ({ index: l * 4 + w, key: 'jagdis'.slice(0, 2 + w) })) }))
+for (let i = 0; i < 6; i++) {
+  const tune = tunes[i]
+  const { contour, frames } = contourTimed(sing(tune, 57, 1, 0.02), SR)
+  const starts: number[] = []
+  let t = 0
+  tune.forEach((n, k) => { if (k % 7 === 0) starts.push(t); t += n.dur })
+  const ref: MelodyRef = { id: 'f' + i, songId: 's', name: '', seconds: t, added: '', contour: Array.from(contour), frames: Array.from(frames),
+    marks: starts.slice(0, 10).map((st, l) => ({ t: st, line: l })) }
+  for (const [shift, speed, from] of [[2, 1.15, 14], [-4, 0.9, 30], [5, 1.0, 42]] as const) {
+    const count = 14
+    const q = contourOf(sing(tune, 57 + shift, speed, 0.08, from, count), SR)
+    // Truth: the note being sung at the end of the clip is from + count - 1.
+    const truthT = tune.slice(0, from + count).reduce((a, n) => a + n.dur, 0) - 0.2
+    const place = followTune(q, [ref])
+    followN++
+    const truthWord = wordAtTime({ lines: lineWords }, ref.marks!, truthT)
+    const gotWord = place ? wordAtTime({ lines: lineWords }, ref.marks!, place.t) : -1
+    if (place && Math.abs(place.t - truthT) < 1.5) followOk++
+    else console.log('follow miss', i, shift, speed, from, place && { t: place.t.toFixed(1), cost: place.cost.toFixed(2) }, 'truth', truthT.toFixed(1), gotWord, truthWord)
+  }
+}
+console.log(`following by tune: within 1.5 s ${followOk}/${followN}`)
+process.exit(ok / total >= 0.9 && falsePos === 0 && followOk / followN >= 0.8 ? 0 : 1)

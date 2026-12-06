@@ -2,14 +2,14 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import { useAccount } from '../lib/account'
 import { useHeard, useHub } from '../lib/hub'
 import { songTitle, SONGS_BY_ID, type Song } from '../lib/library'
-import { identify, isConfident, type Candidate } from '../lib/match'
+import { identify, identifySounds, isConfident, soundsConfident, type Candidate } from '../lib/match'
 import { go } from '../lib/route'
 import { phoneticKey } from '../lib/script'
 import { SAMPLE_RATE } from '../lib/audio'
 import { speechSupported } from '../lib/speech'
 import { CheckIcon, ListIcon, MicIcon, StopIcon } from '../components/Icons'
 import Mandala from '../components/Mandala'
-import { contourOf, matchMelody, melodyConfident, melodyLikely, type MelodyMatch } from '../lib/melody'
+import { contourTimed, matchMelody, melodyConfident, melodyLikely, placeInSong, refTime, type MelodyMatch } from '../lib/melody'
 import { fingerprintQuery, matchPrint, printConfident, unpackPrint, type PrintRef } from '../lib/fingerprint'
 import { useRefs } from '../lib/refStore'
 import { useConfig, type ListenMode } from '../lib/config'
@@ -85,10 +85,16 @@ export default function ListenPage() {
     if (phaseRef.current !== 'listening') return
     const next = [...keys.current, ...words.map(phoneticKey)].slice(-40)
     keys.current = next
-    const ranked = identify(next)
-    setCands(ranked.filter((c) => c.score > 0).slice(0, 3))
-    wordsTop.current = ranked[0]?.score > 0 ? ranked[0] : null
-    if (isConfident(ranked)) succeed(ranked[0].song, ranked[0].position, 'words')
+    // Sounds first (copes with misheard and run-together words); the older word-by-word
+    // score only counts when it agrees.
+    const bySound = identifySounds(next)
+    const byWord = identify(next)
+    const top = bySound[0]
+    const shown = bySound.filter((c) => c.sure >= 0.3).slice(0, 3)
+    setCands(shown)
+    wordsTop.current = top && top.sure >= 0.35 ? top : null
+    if (soundsConfident(bySound) || (isConfident(byWord) && byWord[0].song === top?.song && top.sure >= 0.3))
+      succeed(top.song, top.position, 'words')
   })
 
   // On the phone, every 2 seconds: is a known recording playing (fingerprint)? Whose tune is it?
@@ -101,16 +107,19 @@ export default function ListenPage() {
       if (prints.length) {
         const pm = matchPrint(fingerprintQuery(audio.slice(-SAMPLE_RATE * 8), SAMPLE_RATE), prints)
         const song = pm[0] && SONGS_BY_ID.get(pm[0].songId)
-        if (song && printConfident(pm)) return succeed(song, Math.round(pm[0].at * (song.words.length - 1)), 'recording')
+        if (song && printConfident(pm)) {
+          const ref = refs.find((r) => r.id === pm[0].ref.id)
+          return succeed(song, ref ? placeInSong(song, ref, pm[0].at * ref.seconds) : Math.round(pm[0].at * (song.words.length - 1)), 'recording')
+        }
       }
-      const m = matchMelody(contourOf(audio.slice(-SAMPLE_RATE * 15), SAMPLE_RATE), refs)
+      const m = matchMelody(contourTimed(audio.slice(-SAMPLE_RATE * 15), SAMPLE_RATE).contour, refs)
       setTune(m.slice(0, 3))
       const top = m[0]
       const song = top && SONGS_BY_ID.get(top.songId)
       if (!song) return
       const w = wordsTop.current
       if (w && w.song.id === song.id && melodyLikely(m)) succeed(song, w.position, 'both')
-      else if (melodyConfident(m)) succeed(song, Math.round(top.at * (song.words.length - 1)), 'tune')
+      else if (melodyConfident(m)) succeed(song, placeInSong(song, top.ref, refTime(top.ref, Math.round(top.at * top.ref.contour.length))), 'tune')
     }, 2000)
     return () => window.clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -295,7 +304,7 @@ export default function ListenPage() {
                   const song = SONGS_BY_ID.get(t.songId)
                   return song ? (
                     <li key={t.songId}>
-                      <button onClick={() => go(`song/${song.id}?at=${Math.round(t.at * (song.words.length - 1))}&from=listen`)}>
+                      <button onClick={() => go(`song/${song.id}?at=${placeInSong(song, t.ref, refTime(t.ref, Math.round(t.at * t.ref.contour.length)))}&from=listen`)}>
                         <span className="cand-title">{songTitle(song, script)}</span>
                         <span className="cand-sub">{song.title.en} · by tune</span>
                         <span className="bar"><span style={{ width: `${Math.round(Math.max(5, 100 - t.cost * 150))}%` }} /></span>

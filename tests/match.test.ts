@@ -1,4 +1,4 @@
-import { identify, isConfident } from '../src/lib/match'
+import { identify, identifySounds, isConfident, soundsConfident } from '../src/lib/match'
 import { phoneticKey } from '../src/lib/script'
 import { SONGS } from '../src/lib/library'
 
@@ -22,8 +22,10 @@ const cases: [string, string][] = [
 let fail = 0
 for (const [text, want] of cases) {
   const r = identify(text.split(/\s+/).map(phoneticKey))
-  const ok = r[0].song.id === want
+  const s = identifySounds(text.split(/\s+/).map(phoneticKey))
+  const ok = r[0].song.id === want && s[0].song.id === want
   if (!ok) fail++
+  if (!soundsConfident(s)) console.log(`  (sounds not sure: ${s[0].score.toFixed(1)} vs ${s[1].score.toFixed(1)}, ${s[0].sure.toFixed(2)})`)
   console.log(`${ok ? 'ok  ' : 'FAIL'} conf=${isConfident(r) ? 'y' : 'n'} ${r[0].song.id} ${r[0].score.toFixed(1)} vs ${r[1].score.toFixed(1)} @${r[0].position} "${r[0].song.words[r[0].position].text.en}" | ${text}`)
 }
 console.log('words per song:', SONGS.map((s) => s.words.length).join(','))

@@ -8,7 +8,7 @@
     "build": "tsc -b && vite build",
     "lint": "oxlint",
     "preview": "vite preview",
-    "test": "node scripts/check-songs.mjs && tsx tests/match.test.ts && tsx tests/melody.test.ts && tsx tests/clap.test.ts && tsx tests/callResponse.test.ts && tsx tests/fingerprint.test.ts"
+    "test": "node scripts/check-songs.mjs && tsx tests/match.test.ts && tsx tests/noisy.test.ts && tsx tests/melody.test.ts && tsx tests/clap.test.ts && tsx tests/callResponse.test.ts && tsx tests/fingerprint.test.ts"
   },
   "dependencies": {
     "@fontsource/mukta": "^5.3.1",

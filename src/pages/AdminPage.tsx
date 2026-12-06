@@ -7,12 +7,13 @@ import { BUILT_IN_IDS, CUSTOM_SONGS_KEY, readCustomSongs, SONGS, SONGS_BY_ID } f
 import { processFile, SAMPLE_RATE } from '../lib/audio'
 import { LISTEN_MODES, saveConfig, useConfig } from '../lib/config'
 import { fingerprint, packPrint } from '../lib/fingerprint'
-import { contourOf, type MelodyRef } from '../lib/melody'
+import { contourTimed, type MelodyRef } from '../lib/melody'
 import { addRef, deleteRef, exportRefs, importRefs, useRefs } from '../lib/refStore'
 import { splitWords } from '../lib/script'
 import { SONG_SOURCES, type SongSource } from '../data/songs'
 import { go } from '../lib/route'
 import LabPage from './LabPage'
+import AddRecording from '../components/AddRecording'
 
 type Tab = 'overview' | 'listening' | 'songs' | 'tunes' | 'lab' | 'users' | 'account'
 const TABS: { id: Tab; label: string }[] = [
@@ -351,7 +352,7 @@ function TunesAdmin() {
         const f = files[i]
         setStatus(`Reading the tune of ${f.name} (${i + 1} of ${files.length})…`)
         const { raw } = await processFile(f, false, 600)
-        const contour = contourOf(raw, SAMPLE_RATE)
+        const { contour, frames } = contourTimed(raw, SAMPLE_RATE)
         setStatus(`Making the Shazam-style fingerprint of ${f.name}…`)
         await new Promise((r) => setTimeout(r, 0))
         const print = packPrint(fingerprint(raw, SAMPLE_RATE))
@@ -364,6 +365,7 @@ function TunesAdmin() {
           songId,
           name: label || f.name.replace(/\.[^.]+$/, ''),
           contour: Array.from(contour, (v) => Math.round(v * 10) / 10),
+          frames: Array.from(frames),
           seconds: raw.length / SAMPLE_RATE,
           added: new Date().toISOString(),
           print,
@@ -383,11 +385,10 @@ function TunesAdmin() {
   return (
     <div className="lab">
       <div className="card form">
-        <h2>Add reference recordings</h2>
+        <h2>Add a reference recording</h2>
         <p className="fine">
-          Upload 2–3 recordings of each song, ideally from different temples or singers. From each one Jai learns the tune (to recognise live singing even when the words
-          aren't clear) and makes a Shazam-style fingerprint (to recognise that exact recording instantly when a temple plays it on speakers). Use your own
-          recordings or ones you have permission to use. Jai keeps only the tune's shape and the fingerprint, not the audio.
+          This is what makes Jai accurate. Record a song while it is sung, and tap the big button each time a new line starts. Jai learns the tune and
+          follows the singers line by line. Two or three recordings per song work best. Only the tune's shape and line times are kept, not the audio.
         </p>
         <label>
           Song
@@ -395,13 +396,17 @@ function TunesAdmin() {
             {SONGS.map((s) => <option key={s.id} value={s.id}>{s.title.en} ({refs.filter((r) => r.songId === s.id).length} so far)</option>)}
           </select>
         </label>
-        <label>
-          Recordings
-          <input type="file" accept="audio/*,video/*" multiple onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
-        </label>
-        <label>Label (optional, e.g. "Sunday aarti, Leicester")<input value={label} onChange={(e) => setLabel(e.target.value)} /></label>
-        <button className="btn primary" disabled={!files.length || busy} onClick={add}>{busy ? 'Working…' : `Add ${files.length || ''} reference${files.length === 1 ? '' : 's'}`}</button>
-        {status && <p className="fine" role="status">{status}</p>}
+        {SONGS_BY_ID.get(songId) && <AddRecording song={SONGS_BY_ID.get(songId)!} />}
+        <details className="bulk">
+          <summary>Add several files at once (without line times)</summary>
+          <label>
+            Recordings
+            <input type="file" accept="audio/*,video/*" multiple onChange={(e) => setFiles(Array.from(e.target.files ?? []))} />
+          </label>
+          <label>Label (optional)<input value={label} onChange={(e) => setLabel(e.target.value)} /></label>
+          <button className="btn primary" disabled={!files.length || busy} onClick={add}>{busy ? 'Working…' : `Add ${files.length || ''} reference${files.length === 1 ? '' : 's'}`}</button>
+          {status && <p className="fine" role="status">{status}</p>}
+        </details>
       </div>
 
       <div className="card">
@@ -418,7 +423,7 @@ function TunesAdmin() {
                 <span className="ref-items">
                   {mine.map((r) => (
                     <span key={r.id} className="chip small">
-                      {r.name} · {Math.round(r.seconds / 60) || '<1'} min{r.print?.length ? '' : ' · tune only'}
+                      {r.name} · {Math.round(r.seconds / 60) || '<1'} min{r.marks?.length ? ` · ${r.marks.length} lines timed` : ' · no line times'}{r.print?.length ? '' : ' · tune only'}
                       <button aria-label={`Delete ${r.name}`} onClick={() => deleteRef(r.id)}>×</button>
                     </span>
                   ))}

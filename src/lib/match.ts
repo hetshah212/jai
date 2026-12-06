@@ -3,6 +3,7 @@
 // reduced to phonetic keys, and heard words are scored against them.
 import { SONGS, type Song } from './library'
 import { keysMatch } from './script'
+import { align, heardSounds, perfect, songSounds } from './phonetic'
 
 interface SongIndex {
   song: Song
@@ -85,4 +86,22 @@ export function isConfident(c: Candidate[]): boolean {
   if (!c.length) return false
   const [a, b] = c
   return a.score >= 5 && a.matched >= 3 && (!b || a.score >= b.score * 1.5)
+}
+
+/** Rank songs by lining up the heard sounds with each song's sounds (see phonetic.ts).
+ *  Copes with words run together, split or misheard better than word-by-word matching. */
+export function identifySounds(heardKeys: string[]): (Candidate & { sure: number })[] {
+  const q = heardSounds(heardKeys.filter(Boolean), 40)
+  const out = INDEX.map(({ song }) => {
+    const a = align(q, songSounds(song))
+    return { song, score: a.score, matched: 0, position: Math.max(0, a.end), sure: q.length ? a.score / perfect(q) : 0 }
+  })
+  return out.sort((a, b) => b.score - a.score)
+}
+
+/** Is the top song clearly ahead by sound? */
+export function soundsConfident(c: (Candidate & { sure: number })[]): boolean {
+  if (!c.length) return false
+  const [a, b] = c
+  return a.score >= 16 && a.sure >= 0.42 && (!b || a.score - b.score >= Math.max(6, a.score * 0.25))
 }

@@ -8,6 +8,9 @@ import type { Script } from '../lib/script'
 import { detectCallResponse } from '../lib/callResponse'
 import { SAMPLE_RATE } from '../lib/audio'
 import { useConfig } from '../lib/config'
+import { useRefs } from '../lib/refStore'
+import { contourOf, followTune, placeInSong, type MelodyRef } from '../lib/melody'
+import { fingerprintQuery, matchPrint, printConfident, unpackPrint, type PrintRef } from '../lib/fingerprint'
 
 const SYNC_MS = 8000
 const SYNC_REPEAT_MS = 11000
@@ -211,6 +214,45 @@ function Karaoke({ songId, startAt, fromListen, foundBy, held }: { songId: strin
     return () => window.clearInterval(id)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [live, pace, repeat, song.id])
+
+  // While listening: follow the tune (and any recording being played) using this song's
+  // reference recordings, which say exactly when each line is sung.
+  const allRefs = useRefs()
+  const songRefs = useMemo(() => allRefs.filter((r) => r.songId === song.id), [allRefs, song.id])
+  const songPrints = useMemo<PrintRef[]>(
+    () => songRefs.filter((r) => r.print?.length && r.marks?.length).map((r) => ({ id: r.id, songId: r.songId, seconds: r.seconds, print: unpackPrint(r.print!) })),
+    [songRefs],
+  )
+  const lastPlace = useRef<{ ref: MelodyRef; t: number; at: number } | null>(null)
+  useEffect(() => {
+    if (!(syncing || live) || !songRefs.some((r) => r.marks?.length)) return
+    lastPlace.current = null
+    const id = window.setInterval(() => {
+      const audio = hub.tuneAudio()
+      if (!audio || audio.length < SAMPLE_RATE * 4) return
+      // A known recording on the speakers: exact.
+      if (songPrints.length) {
+        const pm = matchPrint(fingerprintQuery(audio.slice(-SAMPLE_RATE * 8), SAMPLE_RATE), songPrints)
+        if (pm.length && printConfident(pm)) {
+          const ref = songRefs.find((r) => r.id === pm[0].ref.id)!
+          const t = pm[0].at * ref.seconds
+          lastPlace.current = { ref, t, at: performance.now() }
+          f.onPlace(placeInSong(song, ref, t))
+          return
+        }
+      }
+      // Live singing: line up the tune, near where it was last time.
+      const lp = lastPlace.current
+      const place = followTune(contourOf(audio.slice(-SAMPLE_RATE * 12), SAMPLE_RATE), songRefs, (ref) =>
+        lp && lp.ref.id === ref.id ? lp.t + (performance.now() - lp.at) / 1000 : null,
+      )
+      if (!place) return
+      lastPlace.current = { ref: place.ref, t: place.t, at: performance.now() }
+      f.onPlace(placeInSong(song, place.ref, place.t))
+    }, 2500)
+    return () => window.clearInterval(id)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncing, live, songRefs, songPrints, song])
 
   // Listening all song: switch off a little after the last line.
   useEffect(() => {

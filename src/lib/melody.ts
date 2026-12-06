@@ -89,6 +89,12 @@ export function pitchTrack(samples: Float32Array, sampleRate: number): Float32Ar
 
 /** The tune's shape: voiced semitones at CONTOUR_FPS, smoothed, unclear moments removed. */
 export function contourOf(samples: Float32Array, sampleRate: number): Float32Array {
+  return contourTimed(samples, sampleRate).contour
+}
+
+/** The contour plus, for each of its points, its time slot (seconds × CONTOUR_FPS) in the
+ *  recording, so a match can say exactly when in the recording it is. */
+export function contourTimed(samples: Float32Array, sampleRate: number): { contour: Float32Array; frames: Int32Array } {
   const p = pitchTrack(samples, sampleRate)
   const per = 25 / CONTOUR_FPS
   const bins: number[] = []
@@ -99,13 +105,15 @@ export function contourOf(samples: Float32Array, sampleRate: number): Float32Arr
   }
   // Median-smooth over 5 bins to remove octave jumps and glitches.
   const sm: number[] = []
+  const frames: number[] = []
   for (let i = 0; i < bins.length; i++) {
     if (Number.isNaN(bins[i])) continue
     const w: number[] = []
     for (let k = i - 2; k <= i + 2; k++) if (k >= 0 && k < bins.length && !Number.isNaN(bins[k])) w.push(bins[k])
     sm.push(median(w))
+    frames.push(i)
   }
-  return Float32Array.from(sm)
+  return { contour: Float32Array.from(sm), frames: Int32Array.from(frames) }
 }
 
 function median(v: number[]): number {
@@ -176,6 +184,86 @@ export interface MelodyRef {
   added: string
   /** Shazam-style fingerprint of the same recording (fingerprint.ts, packed), if made. */
   print?: number[]
+  /** Time slot (seconds × CONTOUR_FPS) of each contour point. */
+  frames?: number[]
+  /** When each lyric line starts in this recording (tapped along by an admin), in order sung. */
+  marks?: LineMark[]
+}
+
+export interface LineMark {
+  /** Seconds from the start of the recording. */
+  t: number
+  /** Song line index. */
+  line: number
+}
+
+/** Seconds into the recording of contour point `i`. */
+export function refTime(ref: MelodyRef, i: number): number {
+  if (ref.frames?.length) return ref.frames[Math.max(0, Math.min(ref.frames.length - 1, i))] / CONTOUR_FPS
+  return (i / Math.max(1, ref.contour.length)) * ref.seconds
+}
+
+/** Which song word is being sung `t` seconds into a recording with line marks?
+ *  Within a line, words share the time by how long they are. */
+export function wordAtTime(song: { lines: { words: { index: number; key: string }[] }[] }, marks: LineMark[], t: number): number {
+  if (!marks.length) return -1
+  let k = -1
+  for (let i = 0; i < marks.length; i++) if (marks[i].t <= t) k = i
+  if (k < 0) return song.lines[marks[0].line]?.words[0]?.index ?? -1
+  const m = marks[k]
+  const line = song.lines[m.line]
+  if (!line) return -1
+  const lineDur = k + 1 < marks.length ? marks[k + 1].t - m.t : medianLineDur(marks)
+  const frac = Math.max(0, Math.min(0.999, (t - m.t) / Math.max(0.5, lineDur * 0.92)))
+  const weights = line.words.map((w) => w.key.length + 1.5)
+  const total = weights.reduce((a, b) => a + b, 0)
+  let acc = 0
+  for (let i = 0; i < line.words.length; i++) {
+    acc += weights[i] / total
+    if (frac < acc) return line.words[i].index
+  }
+  return line.words[line.words.length - 1].index
+}
+
+function medianLineDur(marks: LineMark[]): number {
+  const d: number[] = []
+  for (let i = 1; i < marks.length; i++) d.push(marks[i].t - marks[i - 1].t)
+  return d.length ? median(d) : 6
+}
+
+export interface TunePlace {
+  ref: MelodyRef
+  /** Seconds into the reference recording where the singers are now. */
+  t: number
+  cost: number
+}
+
+/** Where in this song's (line-marked) references does the heard tune end? Searches near
+ *  `expectT` (seconds into each reference) when given, so repeated tunes resolve to the
+ *  right place. Returns null unless the match is clear. */
+export function followTune(query: Float32Array, refs: MelodyRef[], expect?: (ref: MelodyRef) => number | null): TunePlace | null {
+  if (query.length < 30) return null // ~3 s of clear singing
+  const q = query.length > 100 ? query.slice(query.length - 100) : query
+  let best: TunePlace | null = null
+  for (const ref of refs) {
+    if (!ref.marks?.length) continue
+    const full = Float32Array.from(ref.contour)
+    let lo = 0
+    let hi = full.length
+    const e = expect?.(ref)
+    if (e != null) {
+      // ±30 s around where we think they are (contour points are not evenly spaced in time).
+      while (lo < full.length && refTime(ref, lo) < e - 30) lo++
+      while (hi > lo && refTime(ref, hi - 1) > e + 30) hi--
+    }
+    const r = full.slice(lo, hi)
+    if (r.length < q.length / 2) continue
+    for (const shift of likelyShifts(q, r)) {
+      const { cost, end } = subseqDtw(q, r, shift)
+      if (!best || cost < best.cost) best = { ref, t: refTime(ref, lo + end), cost }
+    }
+  }
+  return best && best.cost < 0.4 ? best : null
 }
 
 export interface MelodyMatch {
@@ -216,4 +304,11 @@ export function melodyLikely(m: MelodyMatch[]): boolean {
   if (!m.length) return false
   const [a, b] = m
   return a.cost < 0.45 && (!b || b.cost >= a.cost * 1.3)
+}
+
+/** Song word at `t` seconds into a reference: from its line marks, or roughly by how far
+ *  through the recording it is when it has none. */
+export function placeInSong(song: { words: unknown[]; lines: { words: { index: number; key: string }[] }[] }, ref: MelodyRef, t: number): number {
+  if (ref.marks?.length) return wordAtTime(song, ref.marks, t)
+  return Math.round(Math.max(0, Math.min(1, t / Math.max(1, ref.seconds))) * (song.words.length - 1))
 }
