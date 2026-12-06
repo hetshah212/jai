@@ -23,10 +23,25 @@ export default function SongPage({ id, query }: { id: string; query: URLSearchPa
       </section>
     )
   }
-  return <Karaoke songId={id} startAt={Number(query.get('at') ?? 0)} fromListen={query.get('from') === 'listen'} />
+  return (
+    <Karaoke
+      songId={id}
+      startAt={Number(query.get('at') ?? 0)}
+      fromListen={query.get('from') === 'listen'}
+      foundBy={query.get('by')}
+      held={query.get('held') === '1'}
+    />
+  )
 }
 
-function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: number; fromListen: boolean }) {
+const FOUND_BY: Record<string, string> = {
+  words: 'found by its words',
+  tune: 'found by its tune',
+  both: 'found by its words and tune',
+  recording: 'found the recording being played',
+}
+
+function Karaoke({ songId, startAt, fromListen, foundBy, held }: { songId: string; startAt: number; fromListen: boolean; foundBy: string | null; held: boolean }) {
   const song = SONGS_BY_ID.get(songId)!
   const { prefs, setSettings, toggleFavorite, addHistory } = useAccount()
   const hub = useHub()
@@ -36,6 +51,15 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
   const [showMeaning, setShowMeaning] = useState(false)
   const [syncing, setSyncing] = useState(false)
   const [toast, setToast] = useState<string | null>(null)
+  // Straight from the Listen screen: say Success where the instructions were.
+  const [success, setSuccess] = useState<string | null>(() =>
+    foundBy && FOUND_BY[foundBy] ? `Success, ${FOUND_BY[foundBy]}.${held ? ' You can let go now.' : ''}` : null,
+  )
+  useEffect(() => {
+    if (!success) return
+    const t = window.setTimeout(() => setSuccess(null), 4000)
+    return () => window.clearTimeout(t)
+  }, [success])
   const { script, second, fontScale, tempos } = prefs.settings
   const pace = tempos[song.id] ?? song.tempo
   const repeat = prefs.settings.repeat?.[song.id] ?? !!song.callResponse
@@ -348,9 +372,9 @@ function Karaoke({ songId, startAt, fromListen }: { songId: string; startAt: num
       </div>
 
       <div className="dock" role="toolbar" aria-label="Sing-along controls">
-        {(toast || syncing || live) && (
-          <p className={`dock-note ${!toast && (live || syncing) ? 'listening' : ''}`} role="status">
-            {toast ??
+        {(success || toast || syncing || live) && (
+          <p className={`dock-note ${success ? 'success' : !toast && (live || syncing) ? 'listening' : ''}`} role="status">
+            {success ?? toast ??
               (live
                 ? 'Listening along · speed adjusts by itself'
                 : listenMode === 'hold'

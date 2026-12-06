@@ -22,7 +22,7 @@ const LANGS = [
 
 /** How long the microphone stays on, by listening mode. */
 const LISTEN_MS: Record<ListenMode, number> = { tap: 12000, hold: 30000, continuous: 60 * 60 * 1000 }
-const SUCCESS_MS = 1600
+const SUCCESS_MS = 500
 
 type Phase = 'idle' | 'listening' | 'success' | 'missed'
 type By = 'words' | 'tune' | 'both' | 'recording'
@@ -34,10 +34,23 @@ const BY_TEXT: Record<By, string> = {
   recording: 'Recognised the recording being played',
 }
 
-const MODE_HINT: Record<ListenMode, string> = {
-  tap: 'Tap while people sing. Jai listens for up to 12 seconds.',
-  hold: 'Press and hold while people sing. Let go when Jai says Success.',
-  continuous: 'Tap once. Jai listens through the whole song and keeps you on the right word.',
+/** Three short steps for each listening mode, shown above the button. */
+const STEPS: Record<ListenMode, string[]> = {
+  tap: [
+    'Wait until people start singing.',
+    'Tap Listen below and point your phone at the singers.',
+    'In a few seconds the words appear here and follow along.',
+  ],
+  hold: [
+    'When people start singing, press and hold Listen below.',
+    'Keep holding until it says Success.',
+    'Let go. The words appear here and follow along.',
+  ],
+  continuous: [
+    'When people start singing, tap Listen below.',
+    'In a few seconds the words appear here.',
+    'Jai keeps listening to stay on the right word. Tap Stop when you are done.',
+  ],
 }
 
 export default function ListenPage() {
@@ -110,8 +123,9 @@ export default function ListenPage() {
     return () => window.clearInterval(id)
   }, [phase])
 
-  function open(f: { song: Song; at: number }) {
-    go(`song/${f.song.id}?at=${f.at}&from=listen${mode === 'continuous' ? '&live=1' : ''}`)
+  function open(f: { song: Song; at: number; by?: By }) {
+    const held = mode === 'hold' && holding.current ? '&held=1' : ''
+    go(`song/${f.song.id}?at=${f.at}&from=listen${f.by ? `&by=${f.by}` : ''}${held}${mode === 'continuous' ? '&live=1' : ''}`)
   }
 
   function succeed(song: Song, position: number, by: By) {
@@ -124,11 +138,10 @@ export default function ListenPage() {
     setFound({ song, at: Math.min(song.words.length - 1, position + 1 + ahead), by })
   }
 
-  // After Success: open the words. In hold mode, when the button is let go (or after a moment).
+  // After Success the words take the place of these instructions, after a short green flash.
   useEffect(() => {
     if (phase !== 'success' || !found) return
-    const wait = mode === 'hold' && holding.current ? 4000 : SUCCESS_MS
-    const t = window.setTimeout(() => open(found), wait)
+    const t = window.setTimeout(() => open(found), SUCCESS_MS)
     return () => window.clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [phase, found])
@@ -173,8 +186,7 @@ export default function ListenPage() {
   const onUp = () => {
     if (mode !== 'hold' || !holding.current) return
     holding.current = false
-    if (phaseRef.current === 'success' && found) open(found)
-    else if (phaseRef.current === 'listening') stop()
+    if (phaseRef.current === 'listening') stop()
   }
   const onKey = (e: React.KeyboardEvent, down: boolean) => {
     if (mode !== 'hold' || (e.key !== ' ' && e.key !== 'Enter') || e.repeat) return
@@ -203,9 +215,131 @@ export default function ListenPage() {
           ? 'Hold'
           : 'Listen'
 
+  const showResults = (listening || phase === 'missed') && (tune.length > 0 || cands.length > 0 || !!hub.transcript)
+
   return (
-    <section className="listen">
-      <div className={`listen-hero ${phase}`}>
+    <section className={`listen ${phase}`}>
+      {/* Top: everything to read. The button stays at the bottom, under the thumb. */}
+      <div className="listen-top" role="status" aria-live="polite">
+        {phase === 'success' && found ? (
+          <div className="listen-say">
+            <p className="kicker">Success</p>
+            <h1 className="found-title">{songTitle(found.song, script)}</h1>
+            <p className="lead">
+              {script !== 'en' && <>{found.song.title.en} · </>}
+              {BY_TEXT[found.by]}
+            </p>
+          </div>
+        ) : listening ? (
+          <div className="listen-say">
+            <p className="kicker">{mode === 'continuous' ? 'Listening along' : 'Listening'}</p>
+            <h1>
+              {mode === 'hold' ? 'Keep holding…' : mode === 'continuous' ? 'Finding the bhajan…' : 'Finding the bhajan…'}
+            </h1>
+            <p className="lead">
+              {mode === 'hold'
+                ? 'Let go when it says Success.'
+                : mode === 'continuous'
+                  ? 'The words will appear here. Tap Stop to turn the microphone off.'
+                  : 'Point your phone at the singers. The words will appear here.'}
+            </p>
+          </div>
+        ) : phase === 'missed' ? (
+          <div className="listen-say">
+            <p className="kicker">Not sure yet</p>
+            <h1>Let's try again</h1>
+            <p className="lead">
+              {mode === 'hold' ? 'Hold a little longer, closer to the singers.' : 'Try again closer to the singers.'} Or pick one of the songs below.
+            </p>
+          </div>
+        ) : (
+          <div className="listen-say">
+            <h1>Which bhajan is this?</h1>
+            <ol className="steps">
+              {STEPS[mode].map((t, i) => (
+                <li key={i}>
+                  <span className="step-n">{i + 1}</span>
+                  <span>{t}</span>
+                </li>
+              ))}
+            </ol>
+          </div>
+        )}
+
+        {showResults && (
+          <div className="heard">
+            {listening && hub.transcript && <p className="heard-text">“{hub.transcript}”</p>}
+            <ul className="cands">
+              {cands.map((c) => (
+                <li key={c.song.id}>
+                  <button onClick={() => go(`song/${c.song.id}?at=${c.position}&from=listen`)}>
+                    <span className="cand-title">{songTitle(c.song, script)}</span>
+                    <span className="cand-sub">{c.song.title.en} · by words</span>
+                    <span className="bar"><span style={{ width: `${Math.round((c.score / best) * 100)}%` }} /></span>
+                  </button>
+                </li>
+              ))}
+              {tune
+                .filter((t) => !cands.some((c) => c.song.id === t.songId))
+                .map((t) => {
+                  const song = SONGS_BY_ID.get(t.songId)
+                  return song ? (
+                    <li key={t.songId}>
+                      <button onClick={() => go(`song/${song.id}?at=${Math.round(t.at * (song.words.length - 1))}&from=listen`)}>
+                        <span className="cand-title">{songTitle(song, script)}</span>
+                        <span className="cand-sub">{song.title.en} · by tune</span>
+                        <span className="bar"><span style={{ width: `${Math.round(Math.max(5, 100 - t.cost * 150))}%` }} /></span>
+                      </button>
+                    </li>
+                  ) : null
+                })}
+            </ul>
+          </div>
+        )}
+
+        {!listening && phase !== 'success' && (
+          <details className="listen-more">
+            <summary>No microphone? Type words or pick a song</summary>
+            <form
+              className="typein"
+              onSubmit={(e) => {
+                e.preventDefault()
+                if (!typed.trim()) return
+                keys.current = []
+                setP('listening')
+                hub.inject(typed)
+                if (phaseRef.current === 'listening') setP('missed')
+                setTyped('')
+              }}
+            >
+              <label htmlFor="typein" className="sr-only">Words you hear</label>
+              <div className="field-row">
+                <input id="typein" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="jai jagdish hare · जय गणेश देवा" />
+                <button type="submit" className="btn primary">Find</button>
+              </div>
+            </form>
+            <div className="listen-foot">
+              <a href="#/songs" className="btn"><ListIcon />All songs</a>
+              <label className="lang-pick">
+                Singing in
+                <select
+                  value={prefs.settings.listenLang}
+                  onChange={(e) => setSettings({ listenLang: e.target.value as typeof prefs.settings.listenLang })}
+                >
+                  {LANGS.map((l) => (
+                    <option key={l.v} value={l.v}>{l.label}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+          </details>
+        )}
+        {!speechSupported && phase === 'idle' && <p className="notice">This browser can't recognise words, so Jai will go by the tune only. Chrome, Edge and Safari can also hear the words.</p>}
+        {hub.error && <p className="notice">{hub.error}</p>}
+      </div>
+
+      {/* Bottom: the one big button. */}
+      <div className="listen-bottom">
         <Mandala progress={progress} state={phase === 'success' ? 'success' : listening ? 'listening' : 'idle'}>
           <button
             className={`mic ${listening ? 'on' : ''} ${phase === 'success' ? 'done' : ''} mode-${mode}`}
@@ -223,113 +357,7 @@ export default function ListenPage() {
             <span className="mic-label">{label}</span>
           </button>
         </Mandala>
-
-        <div className="listen-copy" role="status" aria-live="polite">
-          {phase === 'success' && found ? (
-            <>
-              <h1 className="found-title">{songTitle(found.song, script)}</h1>
-              <p className="lead">
-                {script !== 'en' && <>{found.song.title.en} · </>}
-                {BY_TEXT[found.by]}
-              </p>
-              <p className="found-next">
-                {mode === 'hold' && holding.current ? 'You can let go now.' : mode === 'continuous' ? 'Still listening, opening the words…' : 'Microphone off. Opening the words…'}
-              </p>
-            </>
-          ) : listening ? (
-            <>
-              <h1>{mode === 'continuous' ? 'Listening along' : 'Listening…'}</h1>
-              <p className="lead">
-                {mode === 'hold'
-                  ? 'Keep holding while people sing.'
-                  : mode === 'continuous'
-                    ? 'Jai will stay with you for the whole song. Tap Stop to turn the microphone off.'
-                    : 'Point your phone towards the singers.'}
-              </p>
-            </>
-          ) : phase === 'missed' ? (
-            <>
-              <h1>Not sure yet</h1>
-              <p className="lead">{mode === 'hold' ? 'Hold a little longer, closer to the singers, or pick a song below.' : 'Try again closer to the singers, or pick a song below.'}</p>
-            </>
-          ) : (
-            <>
-              <h1>Which bhajan is this?</h1>
-              <p className="lead">{MODE_HINT[mode]}</p>
-            </>
-          )}
-        </div>
       </div>
-
-      {(listening || phase === 'missed') && (tune.length > 0 || cands.length > 0 || hub.transcript) && (
-        <div className="heard">
-          {listening && hub.transcript && <p className="heard-text">“{hub.transcript}”</p>}
-          <ul className="cands">
-            {cands.map((c) => (
-              <li key={c.song.id}>
-                <button onClick={() => go(`song/${c.song.id}?at=${c.position}&from=listen`)}>
-                  <span className="cand-title">{songTitle(c.song, script)}</span>
-                  <span className="cand-sub">{c.song.title.en} · by words</span>
-                  <span className="bar"><span style={{ width: `${Math.round((c.score / best) * 100)}%` }} /></span>
-                </button>
-              </li>
-            ))}
-            {tune
-              .filter((t) => !cands.some((c) => c.song.id === t.songId))
-              .map((t) => {
-                const song = SONGS_BY_ID.get(t.songId)
-                return song ? (
-                  <li key={t.songId}>
-                    <button onClick={() => go(`song/${song.id}?at=${Math.round(t.at * (song.words.length - 1))}&from=listen`)}>
-                      <span className="cand-title">{songTitle(song, script)}</span>
-                      <span className="cand-sub">{song.title.en} · by tune</span>
-                      <span className="bar"><span style={{ width: `${Math.round(Math.max(5, 100 - t.cost * 150))}%` }} /></span>
-                    </button>
-                  </li>
-                ) : null
-              })}
-          </ul>
-        </div>
-      )}
-
-      {!listening && phase !== 'success' && (
-        <div className="listen-more">
-          <form
-            className="typein"
-            onSubmit={(e) => {
-              e.preventDefault()
-              if (!typed.trim()) return
-              keys.current = []
-              setP('listening')
-              hub.inject(typed)
-              if (phaseRef.current === 'listening') setP('missed')
-              setTyped('')
-            }}
-          >
-            <label htmlFor="typein">Or type a few words you hear</label>
-            <div className="field-row">
-              <input id="typein" value={typed} onChange={(e) => setTyped(e.target.value)} placeholder="jai jagdish hare · जय गणेश देवा" />
-              <button type="submit" className="btn primary">Find</button>
-            </div>
-          </form>
-          <div className="listen-foot">
-            <a href="#/songs" className="btn"><ListIcon />All songs</a>
-            <label className="lang-pick">
-              Singing in
-              <select
-                value={prefs.settings.listenLang}
-                onChange={(e) => setSettings({ listenLang: e.target.value as typeof prefs.settings.listenLang })}
-              >
-                {LANGS.map((l) => (
-                  <option key={l.v} value={l.v}>{l.label}</option>
-                ))}
-              </select>
-            </label>
-          </div>
-          {!speechSupported && <p className="notice">This browser can't recognise words, so Jai will go by the tune only. Chrome, Edge and Safari can also hear the words.</p>}
-          {hub.error && <p className="notice">{hub.error}</p>}
-        </div>
-      )}
     </section>
   )
 }
